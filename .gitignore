@@ -1,0 +1,22 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+*.log
+.env
+.env.*
+.vscode/
+.idea/
+
+# Keep bundled runtime dependencies tracked
+!resources/
+!resources/scrcpy-server-v5.2
+!resources/platform-tools/
+!resources/platform-tools/adb.exe
+!resources/platform-tools/AdbWinApi.dll
+!resources/platform-tools/AdbWinUsbApi.dll

@@ -1,0 +1,28 @@
+{
+  "name": "dexlink",
+  "version": "2.0.0",
+  "description": "Samsung DeX & Android Desktop Mode over USB — minimalist Rust/Tauri v2 Windows client",
+  "scripts": {
+    "build:renderer": "vite build",
+    "typecheck": "tsc --noEmit",
+    "build:rust": "cargo build --release --manifest-path src-tauri/Cargo.toml",
+    "build": "npm run build:renderer && npm run build:rust",
+    "dev": "vite",
+    "dev:rust": "cargo run --manifest-path src-tauri/Cargo.toml",
+    "start": "src-tauri\\target\\release\\dexlink.exe"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.2.0",
+    "@tauri-apps/plugin-dialog": "^2.2.0",
+    "lucide-react": "^0.469.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.17",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.5"
+  }
+}
