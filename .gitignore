@@ -1,7 +1,22 @@
 # Dependencies & build outputs
 node_modules/
 dist/
-src-tauri/target/
+# Keep the Windows runtime used by DeXLink.bat, ignore Cargo intermediates.
+/src-tauri/target/*
+!/src-tauri/target/release/
+/src-tauri/target/release/*
+!/src-tauri/target/release/dexlink.exe
+!/src-tauri/target/release/WebView2Loader.dll
+!/src-tauri/target/release/_up_/
+/src-tauri/target/release/_up_/*
+!/src-tauri/target/release/_up_/resources/
+/src-tauri/target/release/_up_/resources/*
+!/src-tauri/target/release/_up_/resources/scrcpy-server-v5.2
+!/src-tauri/target/release/_up_/resources/platform-tools/
+/src-tauri/target/release/_up_/resources/platform-tools/*
+!/src-tauri/target/release/_up_/resources/platform-tools/adb.exe
+!/src-tauri/target/release/_up_/resources/platform-tools/AdbWinApi.dll
+!/src-tauri/target/release/_up_/resources/platform-tools/AdbWinUsbApi.dll
 src-tauri/gen/
 
 # OS / Editor files

@@ -44,7 +44,9 @@ Samsung telefon ve tabletlerin **DeX / Masaüstü Modu** deneyimini **Windows** 
 ## Kurulum ve Çalıştırma
 
 ### Hızlı Başlatma (Derlenmiş Sürüm)
-Proje klasöründeki `DeXLink.bat` dosyasına çift tıklamanız veya Releases sayfasından indirilen paketi çalıştırmanız yeterlidir.
+GitHub'da **Code → Download ZIP** ile projeyi indirin ve ZIP dosyasının tamamını çıkarın.
+Ana klasördeki `DeXLink.bat` dosyasına veya `src-tauri/target/release/dexlink.exe` dosyasına çift tıklayın.
+Uygulamayı taşırken `release` klasörünü içindeki `WebView2Loader.dll` ve `_up_` klasörüyle birlikte kopyalayın.
 
 ### Kaynak Koddan Derleme
 Gereksinimler: **Node.js 20+**, **Rust (stable)**
