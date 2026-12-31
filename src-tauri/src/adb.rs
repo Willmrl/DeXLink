@@ -27,26 +27,56 @@ fn candidate_adb_paths() -> Vec<PathBuf> {
         if let Some(dir) = exe.parent() {
             list.push(dir.join("platform-tools").join("adb.exe"));
             list.push(dir.join("resources").join("platform-tools").join("adb.exe"));
-            list.push(dir.join("_up_").join("resources").join("platform-tools").join("adb.exe"));
+            list.push(
+                dir.join("_up_")
+                    .join("resources")
+                    .join("platform-tools")
+                    .join("adb.exe"),
+            );
             // Dev/release layout: src-tauri/target/release/dexlink.exe -> ../../../resources/
-            if let Some(root) = dir.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
-                list.push(root.join("resources").join("platform-tools").join("adb.exe"));
+            if let Some(root) = dir
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+            {
+                list.push(
+                    root.join("resources")
+                        .join("platform-tools")
+                        .join("adb.exe"),
+                );
             }
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        list.push(cwd.join("resources").join("platform-tools").join("adb.exe"));
-        list.push(cwd.join("platform-tools").join("adb.exe"));
-    }
     // 2. Fallback to installed Android SDK / common paths
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        list.push(Path::new(&local).join("Android").join("Sdk").join("platform-tools").join("adb.exe"));
+        list.push(
+            Path::new(&local)
+                .join("Android")
+                .join("Sdk")
+                .join("platform-tools")
+                .join("adb.exe"),
+        );
     }
     if let Ok(profile) = std::env::var("USERPROFILE") {
-        list.push(Path::new(&profile).join("AppData").join("Local").join("Android").join("Sdk").join("platform-tools").join("adb.exe"));
+        list.push(
+            Path::new(&profile)
+                .join("AppData")
+                .join("Local")
+                .join("Android")
+                .join("Sdk")
+                .join("platform-tools")
+                .join("adb.exe"),
+        );
         list.push(Path::new(&profile).join("platform-tools").join("adb.exe"));
     }
     list.push(PathBuf::from(r"C:\platform-tools\adb.exe"));
+    if let Some(path) = std::env::var_os("PATH") {
+        list.extend(
+            std::env::split_paths(&path)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join("adb.exe")),
+        );
+    }
     list
 }
 
@@ -58,28 +88,13 @@ pub async fn find_adb_path() -> Option<String> {
     }
 
     for candidate in candidate_adb_paths() {
-        if candidate.is_file() {
+        if tokio::fs::metadata(&candidate)
+            .await
+            .is_ok_and(|meta| meta.is_file())
+        {
             let s = candidate.to_string_lossy().to_string();
             let _ = CACHED_ADB.set(s.clone());
             return Some(s);
-        }
-    }
-
-    if let Ok(out) = tokio::time::timeout(
-        Duration::from_secs(4),
-        hidden_command("where.exe").arg("adb").stdout(Stdio::piped()).stderr(Stdio::null()).output(),
-    )
-    .await
-    {
-        if let Ok(output) = out {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if let Some(first) = stdout.lines().map(str::trim).find(|l| !l.is_empty()) {
-                if Path::new(first).exists() {
-                    let s = first.to_string();
-                    let _ = CACHED_ADB.set(s.clone());
-                    return Some(s);
-                }
-            }
         }
     }
 
@@ -88,6 +103,7 @@ pub async fn find_adb_path() -> Option<String> {
 
 pub async fn run_adb(adb_path: &str, args: &[&str], timeout_secs: u64) -> Result<String, String> {
     let fut = hidden_command(adb_path)
+        .kill_on_drop(true)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -109,26 +125,27 @@ pub async fn run_adb(adb_path: &str, args: &[&str], timeout_secs: u64) -> Result
 
 pub async fn get_adb_status() -> AdbStatus {
     let Some(adb_path) = find_adb_path().await else {
-        return AdbStatus { found: false, path: None, version: None };
+        return AdbStatus {
+            found: false,
+            path: None,
+            version: None,
+        };
     };
     let version = match run_adb(&adb_path, &["version"], 4).await {
         Ok(out) => out
             .lines()
             .find_map(|l| {
                 let idx = l.to_lowercase().find("version ")?;
-                Some(l[idx + 8..].trim().split_whitespace().next()?.to_string())
+                Some(l[idx + 8..].split_whitespace().next()?.to_string())
             })
             .or_else(|| out.lines().next().map(|s| s.trim().to_string())),
         Err(_) => None,
     };
-    AdbStatus { found: true, path: Some(adb_path), version }
-}
-
-async fn shell_prop(adb_path: &str, serial: &str, prop: &str) -> String {
-    run_adb(adb_path, &["-s", serial, "shell", "getprop", prop], 4)
-        .await
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
+    AdbStatus {
+        found: true,
+        path: Some(adb_path),
+        version,
+    }
 }
 
 pub fn format_one_ui(raw: &str) -> String {
@@ -148,18 +165,14 @@ pub fn parse_battery(output: &str) -> (Option<u32>, bool) {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("level:") {
             level = rest.trim().parse::<u32>().ok();
-        } else if let Some(rest) = t.strip_prefix("AC powered:") {
-            if rest.trim().eq_ignore_ascii_case("true") {
-                charging = true;
-            }
-        } else if let Some(rest) = t.strip_prefix("USB powered:") {
-            if rest.trim().eq_ignore_ascii_case("true") {
-                charging = true;
-            }
-        } else if let Some(rest) = t.strip_prefix("Wireless powered:") {
-            if rest.trim().eq_ignore_ascii_case("true") {
-                charging = true;
-            }
+        } else if ["AC powered:", "USB powered:", "Wireless powered:"]
+            .iter()
+            .any(|prefix| {
+                t.strip_prefix(prefix)
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+            })
+        {
+            charging = true;
         }
     }
     (level, charging)
@@ -207,7 +220,7 @@ pub async fn list_devices() -> Vec<DeviceInfo> {
                 product_meta = v.to_string();
             }
         }
-        let connection_type = if serial.contains(':') && !serial.starts_with("emulator-") {
+        let connection_type = if serial.contains(':') || serial.contains("_adb-tls-connect._tcp") {
             "wifi".to_string()
         } else {
             "usb".to_string()
@@ -215,7 +228,11 @@ pub async fn list_devices() -> Vec<DeviceInfo> {
 
         if state != "device" {
             devices.push(DeviceInfo {
-                model: if model_meta.is_empty() { serial.clone() } else { model_meta },
+                model: if model_meta.is_empty() {
+                    serial.clone()
+                } else {
+                    model_meta
+                },
                 serial,
                 state,
                 manufacturer: String::new(),
@@ -231,25 +248,20 @@ pub async fn list_devices() -> Vec<DeviceInfo> {
             continue;
         }
 
-        let (manufacturer, model, market_name, android_version, one_ui_raw, wm_size, battery_out) = tokio::join!(
-            shell_prop(&adb_path, &serial, "ro.product.manufacturer"),
-            shell_prop(&adb_path, &serial, "ro.product.model"),
-            shell_prop(&adb_path, &serial, "ro.product.vendor.marketname"),
-            shell_prop(&adb_path, &serial, "ro.build.version.release"),
-            shell_prop(&adb_path, &serial, "ro.build.version.oneui"),
-            async {
-                run_adb(&adb_path, &["-s", &serial, "shell", "wm", "size"], 4)
-                    .await
-                    .unwrap_or_default()
-            },
-            async {
-                run_adb(&adb_path, &["-s", &serial, "shell", "dumpsys", "battery"], 4)
-                    .await
-                    .unwrap_or_default()
-            },
-        );
-
-        let (battery_level, is_charging) = parse_battery(&battery_out);
+        // One ADB process per connected device. Empty properties retain their line.
+        let query = "getprop ro.product.manufacturer; getprop ro.product.model; \
+            getprop ro.product.vendor.marketname; getprop ro.build.version.release; \
+            getprop ro.build.version.oneui; wm size; dumpsys battery";
+        let details = run_adb(&adb_path, &["-s", &serial, "shell", query], 6)
+            .await
+            .unwrap_or_default();
+        let mut props = details.lines().map(str::trim);
+        let manufacturer = props.next().unwrap_or_default().to_owned();
+        let model = props.next().unwrap_or_default().to_owned();
+        let market_name = props.next().unwrap_or_default().to_owned();
+        let android_version = props.next().unwrap_or_default().to_owned();
+        let one_ui_raw = props.next().unwrap_or_default();
+        let (battery_level, is_charging) = parse_battery(&details);
         let is_samsung = manufacturer.to_lowercase().contains("samsung");
         let chosen_model = if !market_name.is_empty() {
             market_name
@@ -265,11 +277,15 @@ pub async fn list_devices() -> Vec<DeviceInfo> {
             serial,
             state,
             model: chosen_model,
-            manufacturer: if manufacturer.is_empty() { "Android".to_string() } else { manufacturer },
+            manufacturer: if manufacturer.is_empty() {
+                "Android".to_string()
+            } else {
+                manufacturer
+            },
             product: product_meta,
             android_version,
-            one_ui_version: format_one_ui(&one_ui_raw),
-            screen_size: parse_wm_size(&wm_size),
+            one_ui_version: format_one_ui(one_ui_raw),
+            screen_size: parse_wm_size(&details),
             battery_level,
             is_charging,
             is_samsung,
@@ -290,17 +306,41 @@ pub async fn apply_dex_tweaks(serial: &str) -> DexTweaksResult {
     };
 
     let settings = [
-        ("force_desktop_mode_on_external_displays", "1", "Harici ekranda masaüstü modu"),
-        ("enable_freeform_support", "1", "Serbest pencere (freeform) desteği"),
-        ("enable_non_resizable_multi_window", "1", "Tüm uygulamalar için yeniden boyutlandırma"),
-        ("development_settings_enabled", "1", "Geliştirici pencere ayarları"),
+        (
+            "force_desktop_mode_on_external_displays",
+            "1",
+            "Harici ekranda masaüstü modu",
+        ),
+        (
+            "enable_freeform_support",
+            "1",
+            "Serbest pencere (freeform) desteği",
+        ),
+        (
+            "enable_non_resizable_multi_window",
+            "1",
+            "Tüm uygulamalar için yeniden boyutlandırma",
+        ),
+        (
+            "development_settings_enabled",
+            "1",
+            "Geliştirici pencere ayarları",
+        ),
     ];
 
     let mut applied = Vec::new();
     let mut errors = Vec::new();
 
     for (key, value, label) in settings {
-        match run_adb(&adb_path, &["-s", serial, "shell", "settings", "put", "global", key, value], 5).await {
+        match run_adb(
+            &adb_path,
+            &[
+                "-s", serial, "shell", "settings", "put", "global", key, value,
+            ],
+            5,
+        )
+        .await
+        {
             Ok(_) => applied.push(label.to_string()),
             Err(e) => errors.push(format!("{label}: {e}")),
         }
@@ -309,7 +349,10 @@ pub async fn apply_dex_tweaks(serial: &str) -> DexTweaksResult {
     if applied.is_empty() {
         return DexTweaksResult {
             success: false,
-            message: errors.into_iter().next().unwrap_or_else(|| "Ayarlar uygulanamadı.".to_string()),
+            message: errors
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "Ayarlar uygulanamadı.".to_string()),
             applied,
         };
     }
@@ -319,7 +362,11 @@ pub async fn apply_dex_tweaks(serial: &str) -> DexTweaksResult {
         message: if errors.is_empty() {
             "Samsung DeX optimizasyonları uygulandı. Değişikliklerin tam etkili olması için telefonu yeniden başlatmanız önerilir.".to_string()
         } else {
-            format!("{} ayar uygulandı ({} atlandı).", applied.len(), errors.len())
+            format!(
+                "{} ayar uygulandı ({} atlandı).",
+                applied.len(),
+                errors.len()
+            )
         },
         applied,
     }
@@ -336,16 +383,36 @@ pub async fn revert_dex_tweaks(serial: &str) -> DexTweaksResult {
 
     // Never touch development_settings_enabled so USB Debugging stays enabled.
     let settings = [
-        ("force_desktop_mode_on_external_displays", "0", "Harici ekranda masaüstü modu"),
-        ("enable_freeform_support", "0", "Serbest pencere (freeform) desteği"),
-        ("enable_non_resizable_multi_window", "0", "Tüm uygulamalar için yeniden boyutlandırma"),
+        (
+            "force_desktop_mode_on_external_displays",
+            "0",
+            "Harici ekranda masaüstü modu",
+        ),
+        (
+            "enable_freeform_support",
+            "0",
+            "Serbest pencere (freeform) desteği",
+        ),
+        (
+            "enable_non_resizable_multi_window",
+            "0",
+            "Tüm uygulamalar için yeniden boyutlandırma",
+        ),
     ];
 
     let mut applied = Vec::new();
     let mut errors = Vec::new();
 
     for (key, value, label) in settings {
-        match run_adb(&adb_path, &["-s", serial, "shell", "settings", "put", "global", key, value], 5).await {
+        match run_adb(
+            &adb_path,
+            &[
+                "-s", serial, "shell", "settings", "put", "global", key, value,
+            ],
+            5,
+        )
+        .await
+        {
             Ok(_) => applied.push(label.to_string()),
             Err(e) => errors.push(format!("{label}: {e}")),
         }
@@ -354,7 +421,10 @@ pub async fn revert_dex_tweaks(serial: &str) -> DexTweaksResult {
     if applied.is_empty() {
         return DexTweaksResult {
             success: false,
-            message: errors.into_iter().next().unwrap_or_else(|| "Ayarlar geri alınamadı.".to_string()),
+            message: errors
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "Ayarlar geri alınamadı.".to_string()),
             applied,
         };
     }
@@ -364,7 +434,11 @@ pub async fn revert_dex_tweaks(serial: &str) -> DexTweaksResult {
         message: if errors.is_empty() {
             "Samsung DeX optimizasyonları varsayılana geri alındı.".to_string()
         } else {
-            format!("{} ayar geri alındı ({} atlandı).", applied.len(), errors.len())
+            format!(
+                "{} ayar geri alındı ({} atlandı).",
+                applied.len(),
+                errors.len()
+            )
         },
         applied,
     }
@@ -375,7 +449,7 @@ fn escape_shell_single_quote(value: &str) -> String {
 }
 
 pub fn sanitize_remote_path(remote_path: &str) -> String {
-    let trimmed = remote_path.trim();
+    let trimmed = remote_path;
     if trimmed.is_empty() {
         return "/sdcard/Download".to_string();
     }
@@ -390,7 +464,12 @@ pub fn sanitize_remote_path(remote_path: &str) -> String {
         }
     }
     let normalized = format!("/{}", parts.join("/"));
-    if !normalized.starts_with("/sdcard") && !normalized.starts_with("/storage/emulated/0") {
+    if !["/sdcard", "/storage/emulated/0"].iter().any(|root| {
+        normalized == *root
+            || normalized
+                .strip_prefix(root)
+                .is_some_and(|tail| tail.starts_with('/'))
+    }) {
         "/sdcard/Download".to_string()
     } else {
         normalized
@@ -400,7 +479,7 @@ pub fn sanitize_remote_path(remote_path: &str) -> String {
 pub fn parse_ls_output(safe_path: &str, out: &str) -> Vec<RemoteFileEntry> {
     let mut entries = Vec::new();
     for raw_line in out.lines() {
-        let line = raw_line.trim();
+        let line = raw_line.trim_start();
         if line.is_empty() || line.starts_with("total ") {
             continue;
         }
@@ -423,13 +502,13 @@ pub fn parse_ls_output(safe_path: &str, out: &str) -> Vec<RemoteFileEntry> {
             continue;
         };
         let mut name = line[pos + marker.len()..].to_string();
-        if name == "." || name == ".." {
-            continue;
-        }
         if perms.starts_with('l') {
             if let Some((left, _)) = name.split_once(" -> ") {
                 name = left.to_string();
             }
+        }
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+            continue;
         }
         let is_dir = perms.starts_with('d');
         let full_path = if safe_path.ends_with('/') {
@@ -446,16 +525,17 @@ pub fn parse_ls_output(safe_path: &str, out: &str) -> Vec<RemoteFileEntry> {
         });
     }
 
-    entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-    });
+    entries.sort_by_cached_key(|item| (!item.is_dir, item.name.to_lowercase()));
     entries
 }
 
-pub async fn list_remote_files(serial: &str, remote_path: &str) -> Result<Vec<RemoteFileEntry>, String> {
-    let adb_path = find_adb_path().await.ok_or_else(|| "ADB bulunamadı".to_string())?;
+pub async fn list_remote_files(
+    serial: &str,
+    remote_path: &str,
+) -> Result<Vec<RemoteFileEntry>, String> {
+    let adb_path = find_adb_path()
+        .await
+        .ok_or_else(|| "ADB bulunamadı".to_string())?;
     let safe_path = sanitize_remote_path(remote_path);
     let cmd = format!("ls -la {}", escape_shell_single_quote(&safe_path));
     let out = run_adb(&adb_path, &["-s", serial, "shell", &cmd], 8).await?;
@@ -463,7 +543,9 @@ pub async fn list_remote_files(serial: &str, remote_path: &str) -> Result<Vec<Re
 }
 
 pub async fn push_file(serial: &str, local_path: &str, remote_dir: &str) -> Result<String, String> {
-    let adb_path = find_adb_path().await.ok_or_else(|| "ADB bulunamadı".to_string())?;
+    let adb_path = find_adb_path()
+        .await
+        .ok_or_else(|| "ADB bulunamadı".to_string())?;
     let safe_dir = sanitize_remote_path(remote_dir);
     let file_name = Path::new(local_path)
         .file_name()
@@ -474,14 +556,26 @@ pub async fn push_file(serial: &str, local_path: &str, remote_dir: &str) -> Resu
     } else {
         format!("{safe_dir}/{file_name}")
     };
-    run_adb(&adb_path, &["-s", serial, "push", local_path, &remote_path], 120).await?;
+    run_adb(
+        &adb_path,
+        &["-s", serial, "push", local_path, &remote_path],
+        120,
+    )
+    .await?;
     Ok(remote_path)
 }
 
 pub async fn pull_file(serial: &str, remote_path: &str, local_path: &str) -> Result<(), String> {
-    let adb_path = find_adb_path().await.ok_or_else(|| "ADB bulunamadı".to_string())?;
+    let adb_path = find_adb_path()
+        .await
+        .ok_or_else(|| "ADB bulunamadı".to_string())?;
     let safe_path = sanitize_remote_path(remote_path);
-    run_adb(&adb_path, &["-s", serial, "pull", &safe_path, local_path], 120).await?;
+    run_adb(
+        &adb_path,
+        &["-s", serial, "pull", &safe_path, local_path],
+        120,
+    )
+    .await?;
     Ok(())
 }
 
@@ -491,9 +585,7 @@ pub fn parse_mdns_services(out: &str) -> Vec<MdnsService> {
     let mut list = Vec::new();
     for raw_line in out.lines() {
         let line = raw_line.trim();
-        if line.is_empty()
-            || line.starts_with("List of discovered")
-            || line.starts_with("* daemon")
+        if line.is_empty() || line.starts_with("List of discovered") || line.starts_with("* daemon")
         {
             continue;
         }
@@ -516,24 +608,27 @@ pub fn parse_mdns_services(out: &str) -> Vec<MdnsService> {
 }
 
 pub fn extract_wlan_ip(output: &str) -> Option<String> {
-    // Matches `inet 192.168.1.42/24 ...` from `ip -f inet addr show wlan0`
     for line in output.lines() {
         let tokens: Vec<&str> = line.split_whitespace().collect();
-        if let Some(pos) = tokens.iter().position(|&t| t == "inet") {
-            if let Some(cidr) = tokens.get(pos + 1) {
-                let ip = cidr.split('/').next().unwrap_or(cidr);
-                if !ip.starts_with("127.") && ip.split('.').count() == 4 {
-                    return Some(ip.to_string());
-                }
-            }
-        }
-        // Fallback: matches `... src 192.168.1.42 ...` from `ip route`
-        if let Some(pos) = tokens.iter().position(|&t| t == "src") {
-            if let Some(ip) = tokens.get(pos + 1) {
-                if !ip.starts_with("127.") && ip.split('.').count() == 4 {
-                    return Some((*ip).to_string());
-                }
-            }
+        // The default route can belong to a VPN or cellular data.
+        let address = if tokens.first() == Some(&"inet") {
+            tokens.get(1)
+        } else if tokens
+            .windows(2)
+            .any(|p| p[0] == "dev" && p[1].starts_with("wlan"))
+        {
+            tokens.windows(2).find(|p| p[0] == "src").map(|p| &p[1])
+        } else {
+            None
+        };
+        let Some(ip) = address
+            .and_then(|s| s.split('/').next())
+            .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
+        else {
+            continue;
+        };
+        if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast() {
+            return Some(ip.to_string());
         }
     }
     None
@@ -559,7 +654,7 @@ pub async fn pair_wireless(address: &str, code: &str) -> WirelessActionResult {
     };
     let addr = address.trim();
     let pin = code.trim();
-    if addr.is_empty() || pin.is_empty() {
+    if addr.is_empty() || pin.len() != 6 || !pin.bytes().all(|b| b.is_ascii_digit()) {
         return WirelessActionResult {
             success: false,
             message: "Lütfen eşleştirme adresi (IP:Port) ve 6 haneli kodu girin.".to_string(),
@@ -615,7 +710,8 @@ pub async fn connect_wireless(address: &str) -> WirelessActionResult {
         Ok(out) => {
             let trimmed = out.trim().to_string();
             let lower = trimmed.to_lowercase();
-            let ok = lower.contains("connected to") || lower.contains("already connected");
+            let ok = lower.trim_start().starts_with("connected to ")
+                || lower.trim_start().starts_with("already connected to ");
             WirelessActionResult {
                 success: ok,
                 message: if ok {
@@ -657,6 +753,37 @@ pub async fn disconnect_wireless(address: &str) -> WirelessActionResult {
     }
 }
 
+fn wireless_target_ready(result: &str, usb_id: &str) -> bool {
+    !usb_id.is_empty() && result.trim() == usb_id
+}
+
+// ADB can exit successfully before the wireless transport is usable.
+// Only switch the UI after a command answers on the selected tablet.
+async fn connect_usb_target(adb: &str, target: &str, usb_id: &str) -> Result<(), String> {
+    let mut last_error = String::new();
+    for delay in [0, 400, 800, 1200, 1800, 2400] {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        let connect = run_adb(adb, &["connect", target], 3).await;
+        let reply = run_adb(adb, &["-s", target, "shell", "getprop", "ro.serialno"], 3).await;
+        match reply {
+            Ok(id) if wireless_target_ready(&id, usb_id) => return Ok(()),
+            Ok(id) if !id.trim().is_empty() => {
+                return Err("Bu IP adresinde farklı bir cihaz yanıt verdi.".into());
+            }
+            Err(e) if e.contains("unauthorized") => {
+                return Err("Tablette hata ayıklama iznini onaylayıp yeniden deneyin.".into());
+            }
+            Err(e) if e.contains("offline") => {
+                // Clear only this stale transport, never all connected devices.
+                let _ = run_adb(adb, &["disconnect", target], 2).await;
+                last_error = "Cihaz çevrimdışı.".into();
+            }
+            _ => last_error = connect.unwrap_or_else(|e| e).trim().to_owned(),
+        }
+    }
+    Err(format!("Cihaz Wi-Fi üzerinden yanıt vermedi. {last_error}"))
+}
+
 pub async fn enable_wireless_from_usb(serial: &str) -> WirelessActionResult {
     let Some(adb_path) = find_adb_path().await else {
         return WirelessActionResult {
@@ -666,9 +793,15 @@ pub async fn enable_wireless_from_usb(serial: &str) -> WirelessActionResult {
         };
     };
 
-    let ip_out = run_adb(&adb_path, &["-s", serial, "shell", "ip", "-f", "inet", "addr", "show", "wlan0"], 5)
-        .await
-        .unwrap_or_default();
+    let ip_out = run_adb(
+        &adb_path,
+        &[
+            "-s", serial, "shell", "ip", "-f", "inet", "addr", "show", "wlan0",
+        ],
+        5,
+    )
+    .await
+    .unwrap_or_default();
     let mut ip = extract_wlan_ip(&ip_out);
     if ip.is_none() {
         let route_out = run_adb(&adb_path, &["-s", serial, "shell", "ip", "route"], 5)
@@ -685,30 +818,52 @@ pub async fn enable_wireless_from_usb(serial: &str) -> WirelessActionResult {
         };
     };
 
-    if let Err(e) = run_adb(&adb_path, &["-s", serial, "tcpip", "5555"], 8).await {
+    let target = format!("{device_ip}:5555");
+    let props = run_adb(
+        &adb_path,
+        &[
+            "-s",
+            serial,
+            "shell",
+            "getprop ro.serialno; getprop service.adb.tcp.port",
+        ],
+        5,
+    )
+    .await;
+    let Ok(props) = props else {
         return WirelessActionResult {
             success: false,
-            message: format!("TCP/IP modu açılamadı: {e}"),
+            message: "USB bağlantısı kesildi. Kabloyu takıp tekrar deneyin.".into(),
             address: None,
         };
+    };
+    let mut lines = props.lines().map(str::trim);
+    let usb_id = lines.next().filter(|s| !s.is_empty()).unwrap_or(serial);
+    if lines.next() != Some("5555") {
+        if let Err(e) = run_adb(&adb_path, &["-s", serial, "tcpip", "5555"], 8).await {
+            return WirelessActionResult {
+                success: false,
+                message: format!("TCP/IP modu açılamadı: {e}"),
+                address: None,
+            };
+        }
     }
 
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    let target = format!("{device_ip}:5555");
-    match run_adb(&adb_path, &["connect", &target], 12).await {
-        Ok(out) => {
-            let lower = out.to_lowercase();
-            let ok = lower.contains("connected to") || lower.contains("already connected");
-            WirelessActionResult {
-                success: ok,
-                message: if ok {
-                    format!("Kablosuz bağlantı kuruldu ({target}). Artık USB kablosunu çıkarabilirsiniz.")
-                } else {
-                    out.trim().to_string()
-                },
-                address: if ok { Some(target) } else { None },
-            }
-        }
+    match tokio::time::timeout(
+        Duration::from_secs(20),
+        connect_usb_target(&adb_path, &target, usb_id),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err("Süre doldu. İki cihazın aynı Wi-Fi ağına bağlı olduğunu kontrol edin.".into())
+    }) {
+        Ok(()) => WirelessActionResult {
+            success: true,
+            message: format!(
+                "Wi-Fi bağlantısı doğrulandı ({target}). USB kablosunu çıkarabilirsiniz."
+            ),
+            address: Some(target),
+        },
         Err(e) => WirelessActionResult {
             success: false,
             message: format!("Kablosuz bağlantı kurulamadı ({target}): {e}"),
@@ -737,8 +892,16 @@ mod tests {
 
     #[test]
     fn test_sanitize_remote_path() {
-        assert_eq!(sanitize_remote_path("/sdcard/Download/../DCIM"), "/sdcard/DCIM");
+        assert_eq!(
+            sanitize_remote_path("/sdcard/Download/../DCIM"),
+            "/sdcard/DCIM"
+        );
         assert_eq!(sanitize_remote_path("/etc/passwd"), "/sdcard/Download");
+        assert_eq!(sanitize_remote_path("/sdcard2/a"), "/sdcard/Download");
+        assert_eq!(
+            sanitize_remote_path("/storage/emulated/01/a"),
+            "/sdcard/Download"
+        );
         assert_eq!(sanitize_remote_path(""), "/sdcard/Download");
     }
 
@@ -776,5 +939,22 @@ adb-R5GYC2K32QD-abc123\t_adb-tls-pairing._tcp.\t192.168.1.42:37891\n";
         let route_out = "192.168.1.0/24 dev wlan0 proto kernel scope link src 192.168.1.88\n";
         assert_eq!(extract_wlan_ip(route_out), Some("192.168.1.88".to_string()));
         assert_eq!(extract_wlan_ip("inet 127.0.0.1/8 scope host lo\n"), None);
+        assert_eq!(
+            extract_wlan_ip("default dev rmnet0 src 10.1.1.2\n10.0.0.0/24 dev wlan1 src 10.0.0.12"),
+            Some("10.0.0.12".into())
+        );
+        assert_eq!(extract_wlan_ip("default dev tun0 src 10.0.0.1"), None);
+        assert_eq!(extract_wlan_ip("inet 300.4.5.6/24"), None);
+    }
+
+    #[test]
+    fn wifi_handoff_requires_the_usb_device_to_reply() {
+        assert!(wireless_target_ready("tablet\r\n", "tablet"));
+        assert!(!wireless_target_ready("other", "tablet"));
+        assert!(!wireless_target_ready("", ""));
+        assert!(!wireless_target_ready(
+            "already connected to 192.168.1.42:5555",
+            "tablet"
+        ));
     }
 }

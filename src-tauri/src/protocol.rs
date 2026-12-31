@@ -1,9 +1,10 @@
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
+use tokio::time::timeout;
 
-use crate::types::{StreamPacketMeta, VideoSessionMeta};
+use crate::types::VideoSessionMeta;
 
 pub mod control_msg {
     pub const INJECT_KEYCODE: u8 = 0;
@@ -14,9 +15,83 @@ pub mod control_msg {
     pub const SET_CLIPBOARD: u8 = 9;
     pub const SET_DISPLAY_POWER: u8 = 10;
     pub const ROTATE_DEVICE: u8 = 11;
+    pub const UHID_CREATE: u8 = 12;
+    pub const UHID_INPUT: u8 = 13;
+    pub const UHID_DESTROY: u8 = 14;
+    pub const RESET_VIDEO: u8 = 17;
     pub const RESIZE_DISPLAY: u8 = 21;
     pub const SCAN_FILE: u8 = 22;
 }
+
+pub const HID_ID_KEYBOARD: u16 = 1;
+pub const HID_ID_MOUSE: u16 = 2;
+
+/// Standard USB HID 1.11 mouse report descriptor (5 bytes: buttons, dx, dy, wheel, hwheel).
+/// Matches scrcpy v5.2 `hid_mouse.c`.
+pub const HID_MOUSE_REPORT_DESC: &[u8] = &[
+    0x05, 0x01, // Usage Page (Generic Desktop)
+    0x09, 0x02, // Usage (Mouse)
+    0xA1, 0x01, // Collection (Application)
+    0x09, 0x01, //   Usage (Pointer)
+    0xA1, 0x00, //   Collection (Physical)
+    0x05, 0x09, //     Usage Page (Buttons)
+    0x19, 0x01, //     Usage Minimum (1)
+    0x29, 0x05, //     Usage Maximum (5)
+    0x15, 0x00, //     Logical Minimum (0)
+    0x25, 0x01, //     Logical Maximum (1)
+    0x95, 0x05, //     Report Count (5)
+    0x75, 0x01, //     Report Size (1)
+    0x81, 0x02, //     Input (Data, Variable, Absolute): 5 button bits
+    0x95, 0x01, //     Report Count (1)
+    0x75, 0x03, //     Report Size (3)
+    0x81, 0x01, //     Input (Constant): 3 padding bits
+    0x05, 0x01, //     Usage Page (Generic Desktop)
+    0x09, 0x30, //     Usage (X)
+    0x09, 0x31, //     Usage (Y)
+    0x09, 0x38, //     Usage (Wheel)
+    0x15, 0x81, //     Logical Minimum (-127)
+    0x25, 0x7F, //     Logical Maximum (127)
+    0x75, 0x08, //     Report Size (8)
+    0x95, 0x03, //     Report Count (3)
+    0x81, 0x06, //     Input (Data, Variable, Relative): X, Y, Wheel
+    0x05, 0x0C, //     Usage Page (Consumer)
+    0x0A, 0x38, 0x02, // Usage (AC Pan)
+    0x15, 0x81, //     Logical Minimum (-127)
+    0x25, 0x7F, //     Logical Maximum (127)
+    0x75, 0x08, //     Report Size (8)
+    0x95, 0x01, //     Report Count (1)
+    0x81, 0x06, //     Input (Data, Variable, Relative): AC Pan
+    0xC0, //   End Collection
+    0xC0, // End Collection
+];
+
+/// Standard USB HID 1.11 boot keyboard report descriptor (8 bytes: mods, reserved, 6 keys).
+/// Matches scrcpy v5.2 `hid_keyboard.c`.
+pub const HID_KEYBOARD_REPORT_DESC: &[u8] = &[
+    0x05, 0x01, // Usage Page (Generic Desktop)
+    0x09, 0x06, // Usage (Keyboard)
+    0xA1, 0x01, // Collection (Application)
+    0x05, 0x07, //   Usage Page (Key Codes)
+    0x19, 0xE0, //   Usage Minimum (224)
+    0x29, 0xE7, //   Usage Maximum (231)
+    0x15, 0x00, //   Logical Minimum (0)
+    0x25, 0x01, //   Logical Maximum (1)
+    0x75, 0x01, //   Report Size (1)
+    0x95, 0x08, //   Report Count (8)
+    0x81, 0x02, //   Input (Data, Variable, Absolute): Modifier byte
+    0x95, 0x01, //   Report Count (1)
+    0x75, 0x08, //   Report Size (8)
+    0x81, 0x01, //   Input (Constant): Reserved byte
+    0x95, 0x06, //   Report Count (6)
+    0x75, 0x08, //   Report Size (8)
+    0x15, 0x00, //   Logical Minimum (0)
+    0x25, 0x65, //   Logical Maximum (101)
+    0x05, 0x07, //   Usage Page (Key Codes)
+    0x19, 0x00, //   Usage Minimum (0)
+    0x29, 0x65, //   Usage Maximum (101)
+    0x81, 0x00, //   Input (Data, Array): Key array (6 keys)
+    0xC0, // End Collection
+];
 
 pub mod device_msg {
     pub const CLIPBOARD: u8 = 0;
@@ -29,98 +104,57 @@ pub const PACKET_FLAG_CONFIG: u64 = 1u64 << 62;
 pub const PACKET_FLAG_KEY_FRAME: u64 = 1u64 << 61;
 pub const PACKET_PTS_MASK: u64 = (1u64 << 61) - 1;
 
-#[derive(Debug, Clone)]
-pub enum ParsedStreamFrame {
-    Session(VideoSessionMeta),
-    Packet(StreamPacketMeta),
+const MAX_CONTROL_SIZE: usize = 1 << 18;
+const MAX_VIDEO_SIZE: usize = 16 << 20;
+const MAX_AUDIO_SIZE: usize = 256 << 10;
+const FRAME_PREFIX: usize = 10;
+
+#[derive(Debug)]
+pub enum MediaEvent {
+    VideoSession(VideoSessionMeta),
+    Packet(Vec<u8>),
+    AudioDisabled,
 }
 
-pub struct ScrcpyStreamParser {
-    buf: Vec<u8>,
-    pending_payload_size: Option<usize>,
-    pending_is_config: bool,
-    pending_is_key_frame: bool,
-    pending_pts: u64,
-    codec_id: u32,
-    allow_session_meta: bool,
-}
-
-impl ScrcpyStreamParser {
-    pub fn new(codec_id: u32, allow_session_meta: bool) -> Self {
-        Self {
-            buf: Vec::with_capacity(64 * 1024),
-            pending_payload_size: None,
-            pending_is_config: false,
-            pending_is_key_frame: false,
-            pending_pts: 0,
+// Read directly into the WebSocket message, reserving its 10-byte prefix.
+async fn read_frame(
+    stream: &mut (impl AsyncRead + Unpin),
+    video_codec: Option<u32>,
+) -> io::Result<MediaEvent> {
+    let flags = stream.read_u64().await?;
+    let size = stream.read_u32().await?;
+    if flags & PACKET_FLAG_SESSION != 0 {
+        let width = flags as u32;
+        let codec_id = video_codec.ok_or(io::ErrorKind::InvalidData)?;
+        if !(1..=8192).contains(&width) || !(1..=8192).contains(&size) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        return Ok(MediaEvent::VideoSession(VideoSessionMeta {
+            width,
+            height: size,
             codec_id,
-            allow_session_meta,
-        }
+            is_client_resize: flags & (1 << 32) != 0,
+        }));
     }
 
-    pub fn push(&mut self, chunk: &[u8]) -> Vec<ParsedStreamFrame> {
-        self.buf.extend_from_slice(chunk);
-        let mut out = Vec::new();
-
-        loop {
-            if self.pending_payload_size.is_none() {
-                if self.buf.len() < 12 {
-                    break;
-                }
-                let header: [u8; 12] = self.buf[..12].try_into().unwrap();
-                self.buf.drain(..12);
-
-                let pts_and_flags = u64::from_be_bytes(header[0..8].try_into().unwrap());
-                let word2 = u32::from_be_bytes(header[8..12].try_into().unwrap());
-
-                if self.allow_session_meta && (pts_and_flags & PACKET_FLAG_SESSION) != 0 {
-                    let flags = u32::from_be_bytes(header[0..4].try_into().unwrap());
-                    let width = u32::from_be_bytes(header[4..8].try_into().unwrap());
-                    out.push(ParsedStreamFrame::Session(VideoSessionMeta {
-                        width,
-                        height: word2,
-                        codec_id: self.codec_id,
-                        is_client_resize: (flags & 1) != 0,
-                    }));
-                    continue;
-                }
-
-                let is_config = (pts_and_flags & PACKET_FLAG_CONFIG) != 0;
-                let is_key_frame = !is_config && (pts_and_flags & PACKET_FLAG_KEY_FRAME) != 0;
-                let pts = if is_config { 0 } else { pts_and_flags & PACKET_PTS_MASK };
-
-                if word2 == 0 {
-                    out.push(ParsedStreamFrame::Packet(StreamPacketMeta {
-                        is_config,
-                        is_key_frame,
-                        pts,
-                        data: Vec::new(),
-                    }));
-                    continue;
-                }
-
-                self.pending_payload_size = Some(word2 as usize);
-                self.pending_is_config = is_config;
-                self.pending_is_key_frame = is_key_frame;
-                self.pending_pts = pts;
-            }
-
-            let need = self.pending_payload_size.unwrap();
-            if self.buf.len() < need {
-                break;
-            }
-            let data = self.buf.drain(..need).collect();
-            out.push(ParsedStreamFrame::Packet(StreamPacketMeta {
-                is_config: self.pending_is_config,
-                is_key_frame: self.pending_is_key_frame,
-                pts: self.pending_pts,
-                data,
-            }));
-            self.pending_payload_size = None;
-        }
-
-        out
+    let size = size as usize;
+    let (channel, limit) = if video_codec.is_some() {
+        (1, MAX_VIDEO_SIZE)
+    } else {
+        (2, MAX_AUDIO_SIZE)
+    };
+    if size > limit {
+        return Err(io::ErrorKind::InvalidData.into());
     }
+    let config = flags & PACKET_FLAG_CONFIG != 0;
+    let key = !config && flags & PACKET_FLAG_KEY_FRAME != 0;
+    let pts = if config { 0 } else { flags & PACKET_PTS_MASK };
+    let mut frame = vec![0; FRAME_PREFIX + size];
+    frame[0] = channel;
+    frame[1] = u8::from(config) | (u8::from(key) << 1);
+    frame[2..FRAME_PREFIX].copy_from_slice(&pts.to_be_bytes());
+    stream.read_exact(&mut frame[FRAME_PREFIX..]).await?;
+    Ok(MediaEvent::Packet(frame))
 }
 
 // ---------- Exact scrcpy-server v5.2 Big-Endian Control Encoders ----------
@@ -205,9 +239,7 @@ pub fn encode_back_or_screen_on(action: u8) -> Vec<u8> {
 }
 
 pub fn encode_set_clipboard(sequence: u64, paste: bool, text: &str) -> Vec<u8> {
-    let max_len = (1usize << 18) - 14;
-    let raw = text.as_bytes();
-    let sliced = if raw.len() > max_len { &raw[..max_len] } else { raw };
+    let sliced = &text.as_bytes()[..text.floor_char_boundary(MAX_CONTROL_SIZE - 14)];
     let mut b = Vec::with_capacity(14 + sliced.len());
     b.push(control_msg::SET_CLIPBOARD);
     b.extend_from_slice(&sequence.to_be_bytes());
@@ -222,8 +254,8 @@ pub fn encode_set_display_power(on: bool) -> Vec<u8> {
 }
 
 pub fn encode_resize_display(width: u32, height: u32) -> Vec<u8> {
-    let w = (((width as f64 / 8.0).round() as u32) * 8).clamp(320, 4096) as u16;
-    let h = (((height as f64 / 8.0).round() as u32) * 8).clamp(240, 4096) as u16;
+    let w = ((width.clamp(320, 4096) + 4) & !7) as u16;
+    let h = ((height.clamp(240, 4096) + 4) & !7) as u16;
     let mut b = Vec::with_capacity(5);
     b.push(control_msg::RESIZE_DISPLAY);
     b.extend_from_slice(&w.to_be_bytes());
@@ -244,32 +276,122 @@ pub fn encode_empty_control(msg_type: u8) -> Vec<u8> {
     vec![msg_type]
 }
 
+pub fn encode_uhid_create(
+    id: u16,
+    vendor_id: u16,
+    product_id: u16,
+    name: &str,
+    report_desc: &[u8],
+) -> Vec<u8> {
+    let name_bytes = name.as_bytes();
+    let name_len = name_bytes.len().min(127);
+    let mut b = Vec::with_capacity(10 + name_len + report_desc.len());
+    b.push(control_msg::UHID_CREATE);
+    b.extend_from_slice(&id.to_be_bytes());
+    b.extend_from_slice(&vendor_id.to_be_bytes());
+    b.extend_from_slice(&product_id.to_be_bytes());
+    b.push(name_len as u8);
+    b.extend_from_slice(&name_bytes[..name_len]);
+    b.extend_from_slice(&(report_desc.len() as u16).to_be_bytes());
+    b.extend_from_slice(report_desc);
+    b
+}
+
+pub fn encode_uhid_input(id: u16, data: &[u8]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(5 + data.len());
+    b.push(control_msg::UHID_INPUT);
+    b.extend_from_slice(&id.to_be_bytes());
+    b.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    b.extend_from_slice(data);
+    b
+}
+
+pub fn encode_uhid_destroy(id: u16) -> Vec<u8> {
+    let mut b = Vec::with_capacity(3);
+    b.push(control_msg::UHID_DESTROY);
+    b.extend_from_slice(&id.to_be_bytes());
+    b
+}
+
+pub fn encode_uhid_mouse_report(buttons: u8, dx: i8, dy: i8, wheel: i8, hwheel: i8) -> Vec<u8> {
+    encode_uhid_input(
+        HID_ID_MOUSE,
+        &[
+            buttons & 0x1f,
+            dx as u8,
+            dy as u8,
+            wheel as u8,
+            hwheel as u8,
+        ],
+    )
+}
+
+pub fn encode_uhid_keyboard_report(mods: u8, keys: [u8; 6]) -> Vec<u8> {
+    encode_uhid_input(
+        HID_ID_KEYBOARD,
+        &[
+            mods, 0, keys[0], keys[1], keys[2], keys[3], keys[4], keys[5],
+        ],
+    )
+}
+
 // ---------- Live Async Client ----------
 
-#[derive(Debug, Clone)]
-pub enum ClientEvent {
-    VideoSession(VideoSessionMeta),
-    VideoPacket(StreamPacketMeta),
-    AudioPacket(StreamPacketMeta),
-    AudioDisabled,
+#[derive(Debug)]
+pub enum LifecycleEvent {
     Clipboard(String),
-    Disconnected(String),
+    Disconnected(&'static str),
 }
+
+pub type ControlSender = mpsc::Sender<Vec<u8>>;
 
 pub struct ScrcpyClient {
     pub device_name: String,
     pub audio_enabled: bool,
-    pub control_tx: mpsc::UnboundedSender<Vec<u8>>,
-    pub events_tx: broadcast::Sender<ClientEvent>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    pub control_tx: ControlSender,
+    readers: tokio::task::JoinSet<()>,
+    writer: tokio::task::JoinHandle<()>,
+}
+
+async fn read_device_message(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Option<String>> {
+    match stream.read_u8().await? {
+        device_msg::CLIPBOARD => {
+            let len = stream.read_u32().await? as usize;
+            if len > MAX_CONTROL_SIZE - 5 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut bytes = vec![0; len];
+            stream.read_exact(&mut bytes).await?;
+            return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+        }
+        device_msg::ACK_CLIPBOARD => {
+            stream.read_u64().await?;
+        }
+        device_msg::UHID_OUTPUT => {
+            let _id = stream.read_u16().await?;
+            let len = stream.read_u16().await? as usize;
+            stream.read_exact(&mut vec![0; len]).await?;
+        }
+        _ => return Err(io::ErrorKind::InvalidData.into()),
+    }
+    Ok(None)
 }
 
 impl ScrcpyClient {
-    pub async fn connect(port: u16, want_audio: bool) -> Result<Self, String> {
+    pub async fn connect(
+        port: u16,
+        want_audio: bool,
+        media_tx: mpsc::Sender<MediaEvent>,
+        events: mpsc::Sender<LifecycleEvent>,
+    ) -> Result<Self, String> {
         let mut video_stream = connect_video_with_retry(port, Duration::from_secs(12)).await?;
 
         let audio_stream = if want_audio {
-            Some(connect_tcp(port).await.map_err(|e| format!("Ses soketi hatası: {e}"))?)
+            Some(
+                connect_tcp(port)
+                    .await
+                    .map_err(|e| format!("Ses soketi hatası: {e}"))?,
+            )
         } else {
             None
         };
@@ -298,154 +420,107 @@ impl ScrcpyClient {
             return Err("Cihaz video akışını başlatamadı.".to_string());
         }
 
-        let (events_tx, _) = broadcast::channel::<ClientEvent>(256);
-        let (control_tx, mut control_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let mut tasks = Vec::new();
+        // Complete all handshakes before spawning tasks so cancellation drops the sockets.
+        let audio = if let Some(mut stream) = audio_stream {
+            match timeout(Duration::from_secs(3), stream.read_u32()).await {
+                Ok(Ok(id)) if id > 1 => Some(stream),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let audio_enabled = audio.is_some();
+        let (control_tx, mut control_rx) = mpsc::channel::<Vec<u8>>(256);
+        let mut readers = tokio::task::JoinSet::new();
 
-        // Video reader task
-        {
-            let tx = events_tx.clone();
-            tasks.push(tokio::spawn(async move {
-                let mut parser = ScrcpyStreamParser::new(video_codec_id, true);
-                let mut chunk = vec![0u8; 64 * 1024];
-                loop {
-                    match video_stream.read(&mut chunk).await {
-                        Ok(0) | Err(_) => {
-                            let _ = tx.send(ClientEvent::Disconnected("video".to_string()));
-                            break;
+        let video_events = events.clone();
+        let video_tx = media_tx.clone();
+        readers.spawn(async move {
+            let mut stream = BufReader::with_capacity(64 * 1024, video_stream);
+            while let Ok(frame) = read_frame(&mut stream, Some(video_codec_id)).await {
+                // Preserve reference frames, including the first keyframe before WS opens.
+                if video_tx.send(frame).await.is_err() {
+                    return;
+                }
+            }
+            let _ = video_events
+                .send(LifecycleEvent::Disconnected("video"))
+                .await;
+        });
+
+        if let Some(stream) = audio {
+            readers.spawn(async move {
+                let mut stream = BufReader::new(stream);
+                while let Ok(MediaEvent::Packet(packet)) = read_frame(&mut stream, None).await {
+                    let config = packet[1] & 1 != 0;
+                    let frame = MediaEvent::Packet(packet);
+                    if config {
+                        if media_tx.send(frame).await.is_err() {
+                            return;
                         }
-                        Ok(n) => {
-                            for frame in parser.push(&chunk[..n]) {
-                                match frame {
-                                    ParsedStreamFrame::Session(meta) => {
-                                        let _ = tx.send(ClientEvent::VideoSession(meta));
-                                    }
-                                    ParsedStreamFrame::Packet(pkt) => {
-                                        let _ = tx.send(ClientEvent::VideoPacket(pkt));
-                                    }
-                                }
-                            }
-                        }
+                    } else if let Err(mpsc::error::TrySendError::Closed(_)) =
+                        media_tx.try_send(frame)
+                    {
+                        return;
                     }
                 }
-            }));
+                let _ = media_tx.send(MediaEvent::AudioDisabled).await;
+            });
         }
 
-        // Audio reader task
-        let mut audio_enabled = false;
-        if let Some(mut stream) = audio_stream {
-            let mut acodec_buf = [0u8; 4];
-            if stream.read_exact(&mut acodec_buf).await.is_ok() {
-                let acodec_id = u32::from_be_bytes(acodec_buf);
-                if acodec_id > 1 {
-                    audio_enabled = true;
-                    let tx = events_tx.clone();
-                    tasks.push(tokio::spawn(async move {
-                        let mut parser = ScrcpyStreamParser::new(acodec_id, false);
-                        let mut chunk = vec![0u8; 16 * 1024];
-                        loop {
-                            match stream.read(&mut chunk).await {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => {
-                                    for frame in parser.push(&chunk[..n]) {
-                                        if let ParsedStreamFrame::Packet(pkt) = frame {
-                                            let _ = tx.send(ClientEvent::AudioPacket(pkt));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }));
-                } else {
-                    let _ = events_tx.send(ClientEvent::AudioDisabled);
-                }
-            } else {
-                let _ = events_tx.send(ClientEvent::AudioDisabled);
-            }
-        }
-
-        // Split control socket into writer & reader tasks
-        let (mut ctrl_read, mut ctrl_write) = control_stream.into_split();
-
-        tasks.push(tokio::spawn(async move {
+        let (ctrl_read, mut ctrl_write) = control_stream.into_split();
+        let writer_events = events.clone();
+        let writer = tokio::spawn(async move {
+            let mut batch = Vec::with_capacity(4096);
             while let Some(msg) = control_rx.recv().await {
-                if ctrl_write.write_all(&msg).await.is_err() {
+                batch.clear();
+                batch.extend_from_slice(&msg);
+                while batch.len() < 4096 {
+                    match control_rx.try_recv() {
+                        Ok(more) => batch.extend_from_slice(&more),
+                        Err(_) => break,
+                    }
+                }
+                if !matches!(
+                    timeout(Duration::from_secs(3), ctrl_write.write_all(&batch)).await,
+                    Ok(Ok(()))
+                ) {
+                    let _ = writer_events
+                        .send(LifecycleEvent::Disconnected("control"))
+                        .await;
                     break;
                 }
             }
-        }));
+        });
 
-        {
-            let tx = events_tx.clone();
-            tasks.push(tokio::spawn(async move {
-                let mut buf = Vec::with_capacity(4096);
-                let mut tmp = vec![0u8; 4096];
-                loop {
-                    match ctrl_read.read(&mut tmp).await {
-                        Ok(0) | Err(_) => {
-                            let _ = tx.send(ClientEvent::Disconnected("control".to_string()));
-                            break;
-                        }
-                        Ok(n) => {
-                            buf.extend_from_slice(&tmp[..n]);
-                            while !buf.is_empty() {
-                                match buf[0] {
-                                    device_msg::CLIPBOARD => {
-                                        if buf.len() < 5 {
-                                            break;
-                                        }
-                                        let len = u32::from_be_bytes(buf[1..5].try_into().unwrap()) as usize;
-                                        if buf.len() < 5 + len {
-                                            break;
-                                        }
-                                        let text = String::from_utf8_lossy(&buf[5..5 + len]).to_string();
-                                        buf.drain(..5 + len);
-                                        let _ = tx.send(ClientEvent::Clipboard(text));
-                                    }
-                                    device_msg::ACK_CLIPBOARD => {
-                                        if buf.len() < 9 {
-                                            break;
-                                        }
-                                        buf.drain(..9);
-                                    }
-                                    device_msg::UHID_OUTPUT => {
-                                        if buf.len() < 5 {
-                                            break;
-                                        }
-                                        let data_len = u16::from_be_bytes(buf[3..5].try_into().unwrap()) as usize;
-                                        if buf.len() < 5 + data_len {
-                                            break;
-                                        }
-                                        buf.drain(..5 + data_len);
-                                    }
-                                    _ => {
-                                        buf.clear();
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
+        readers.spawn(async move {
+            let mut stream = BufReader::new(ctrl_read);
+            while let Ok(msg) = read_device_message(&mut stream).await {
+                if let Some(text) = msg {
+                    let _ = events.try_send(LifecycleEvent::Clipboard(text));
                 }
-            }));
-        }
+            }
+            let _ = events.send(LifecycleEvent::Disconnected("control")).await;
+        });
 
         Ok(Self {
             device_name,
             audio_enabled,
             control_tx,
-            events_tx,
-            tasks,
+            readers,
+            writer,
         })
     }
 
-    pub fn send(&self, data: Vec<u8>) {
-        let _ = self.control_tx.send(data);
-    }
-
-    pub fn close(&mut self) {
-        for handle in self.tasks.drain(..) {
-            handle.abort();
+    pub async fn close(mut self) {
+        self.readers.abort_all();
+        drop(self.control_tx);
+        // Flush queued key-up and UHID destroy messages within a bounded grace period.
+        if timeout(Duration::from_millis(200), &mut self.writer)
+            .await
+            .is_err()
+        {
+            self.writer.abort();
         }
     }
 }
@@ -463,9 +538,11 @@ async fn connect_video_with_retry(port: u16, max_wait: Duration) -> Result<TcpSt
         match connect_tcp(port).await {
             Ok(mut stream) => {
                 let mut dummy = [0u8; 1];
-                match stream.read_exact(&mut dummy).await {
-                    Ok(_) => return Ok(stream),
-                    Err(e) => last_err = e.to_string(),
+                match tokio::time::timeout_at(deadline, stream.read_exact(&mut dummy)).await {
+                    Ok(Ok(_)) if dummy[0] == 0 => return Ok(stream),
+                    Ok(Ok(_)) => return Err("Geçersiz scrcpy bağlantısı".to_string()),
+                    Ok(Err(e)) => last_err = e.to_string(),
+                    Err(_) => return Err("scrcpy yanıtı zaman aşımına uğradı".to_string()),
                 }
             }
             Err(e) => last_err = e.to_string(),
@@ -479,10 +556,34 @@ async fn connect_video_with_retry(port: u16, max_wait: Duration) -> Result<TcpSt
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_stream_parser_split_chunks() {
-        let mut parser = ScrcpyStreamParser::new(0x6832_3634, true);
+    #[tokio::test]
+    async fn silent_forward_respects_deadline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let result = timeout(
+            Duration::from_secs(2),
+            connect_video_with_retry(port, Duration::from_millis(80)),
+        )
+        .await;
+        assert!(matches!(result, Ok(Err(_))));
+    }
 
+    #[tokio::test]
+    async fn device_messages_preserve_boundaries() {
+        let mut bytes: &[u8] = &[
+            1, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 1, 0, 2, 8, 9, 0, 0, 0, 0, 2, 0xc3, 0xbc,
+        ];
+        assert_eq!(read_device_message(&mut bytes).await.unwrap(), None);
+        assert_eq!(read_device_message(&mut bytes).await.unwrap(), None);
+        assert_eq!(
+            read_device_message(&mut bytes).await.unwrap().as_deref(),
+            Some("ü")
+        );
+        assert!(bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_stream_parser_split_chunks() {
         let mut session = [0u8; 12];
         session[0..4].copy_from_slice(&(((PACKET_FLAG_SESSION >> 32) as u32) | 1).to_be_bytes());
         session[4..8].copy_from_slice(&1920u32.to_be_bytes());
@@ -505,37 +606,58 @@ mod tests {
         all.extend_from_slice(&key_hdr);
         all.extend_from_slice(&key_payload);
 
-        let mut frames = Vec::new();
-        frames.extend(parser.push(&all[..5]));
-        frames.extend(parser.push(&all[5..19]));
-        frames.extend(parser.push(&all[19..]));
+        let (mut tx, mut rx) = tokio::io::duplex(5);
+        tokio::spawn(async move { tx.write_all(&all).await.unwrap() });
+        let codec = Some(0x6832_3634);
+        let MediaEvent::VideoSession(meta) = read_frame(&mut rx, codec).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!((meta.width, meta.height), (1920, 1080));
+        assert!(meta.is_client_resize);
+        let MediaEvent::Packet(cfg) = read_frame(&mut rx, codec).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(&cfg[..2], &[1, 1]);
+        assert_eq!(&cfg[10..], cfg_payload);
+        let MediaEvent::Packet(key) = read_frame(&mut rx, codec).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(&key[..2], &[1, 2]);
+        assert_eq!(&key[2..10], &123456u64.to_be_bytes());
+        assert_eq!(&key[10..], key_payload);
+    }
 
-        assert_eq!(frames.len(), 3);
-        match &frames[0] {
-            ParsedStreamFrame::Session(m) => {
-                assert_eq!(m.width, 1920);
-                assert_eq!(m.height, 1080);
-                assert!(m.is_client_resize);
-            }
-            _ => panic!("expected session meta"),
+    #[tokio::test]
+    async fn rejects_oversized_headers_before_reading_payload() {
+        let mut header = [0; 12];
+        header[8..].fill(255);
+        for codec in [None, Some(1)] {
+            assert_eq!(
+                read_frame(&mut &header[..], codec)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
         }
-        match &frames[1] {
-            ParsedStreamFrame::Packet(p) => {
-                assert!(p.is_config);
-                assert!(!p.is_key_frame);
-                assert_eq!(p.data, cfg_payload);
-            }
-            _ => panic!("expected config packet"),
-        }
-        match &frames[2] {
-            ParsedStreamFrame::Packet(p) => {
-                assert!(!p.is_config);
-                assert!(p.is_key_frame);
-                assert_eq!(p.pts, 123_456);
-                assert_eq!(p.data, key_payload);
-            }
-            _ => panic!("expected keyframe packet"),
-        }
+        assert_eq!(
+            read_device_message(&mut &header[7..])
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn clipboard_truncation_preserves_utf8() {
+        let msg = encode_set_clipboard(1, false, &"€".repeat(100_000));
+        assert!(msg.len() <= MAX_CONTROL_SIZE);
+        assert!(std::str::from_utf8(&msg[14..]).is_ok());
+        assert_eq!(
+            u32::from_be_bytes(msg[10..14].try_into().unwrap()) as usize,
+            msg.len() - 14
+        );
     }
 
     #[test]
@@ -545,8 +667,14 @@ mod tests {
         let touch = encode_touch(0, -1, 960.0, 540.0, 1920.0, 1080.0, 1.0, 1, 1);
         assert_eq!(touch.len(), 32);
         assert_eq!(i64::from_be_bytes(touch[2..10].try_into().unwrap()), -1);
-        assert_eq!(u16::from_be_bytes(touch[22..24].try_into().unwrap()), 0xffff);
-        assert_eq!(encode_scroll(500.0, 500.0, 1920.0, 1080.0, 0.0, -2.0, 0).len(), 21);
+        assert_eq!(
+            u16::from_be_bytes(touch[22..24].try_into().unwrap()),
+            0xffff
+        );
+        assert_eq!(
+            encode_scroll(500.0, 500.0, 1920.0, 1080.0, 0.0, -2.0, 0).len(),
+            21
+        );
         assert_eq!(encode_back_or_screen_on(0).len(), 2);
         assert_eq!(encode_set_clipboard(1, true, "hello").len(), 19);
         assert_eq!(encode_set_display_power(false).len(), 2);
@@ -555,5 +683,37 @@ mod tests {
         assert_eq!(u16::from_be_bytes(resize[1..3].try_into().unwrap()) % 8, 0);
         assert_eq!(u16::from_be_bytes(resize[3..5].try_into().unwrap()) % 8, 0);
         assert_eq!(encode_scan_file("/sdcard/Download/a.pdf").len(), 5 + 22);
+    }
+
+    #[test]
+    fn test_uhid_encoders() {
+        let create_kb = encode_uhid_create(HID_ID_KEYBOARD, 0, 0, "KB", HID_KEYBOARD_REPORT_DESC);
+        assert_eq!(create_kb[0], control_msg::UHID_CREATE);
+        assert_eq!(
+            u16::from_be_bytes(create_kb[1..3].try_into().unwrap()),
+            HID_ID_KEYBOARD
+        );
+        assert_eq!(create_kb[7], 2);
+        assert_eq!(create_kb.len(), 10 + 2 + HID_KEYBOARD_REPORT_DESC.len());
+
+        let create_mouse = encode_uhid_create(HID_ID_MOUSE, 0, 0, "Mouse", HID_MOUSE_REPORT_DESC);
+        assert_eq!(create_mouse.len(), 10 + 5 + HID_MOUSE_REPORT_DESC.len());
+
+        let mouse_rep = encode_uhid_mouse_report(0x01, 10, -5, 1, 0);
+        assert_eq!(mouse_rep.len(), 5 + 5);
+        assert_eq!(mouse_rep[0], control_msg::UHID_INPUT);
+        assert_eq!(mouse_rep[5], 0x01);
+        assert_eq!(mouse_rep[6] as i8, 10);
+        assert_eq!(mouse_rep[7] as i8, -5);
+
+        let kb_rep = encode_uhid_keyboard_report(0x02, [0x04, 0x1A, 0, 0, 0, 0]);
+        assert_eq!(kb_rep.len(), 5 + 8);
+        assert_eq!(kb_rep[5], 0x02);
+        assert_eq!(kb_rep[6], 0x00);
+        assert_eq!(kb_rep[7], 0x04);
+        assert_eq!(kb_rep[8], 0x1A);
+
+        let destroy = encode_uhid_destroy(HID_ID_MOUSE);
+        assert_eq!(destroy, vec![control_msg::UHID_DESTROY, 0x00, 0x02]);
     }
 }

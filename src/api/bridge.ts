@@ -37,10 +37,10 @@ export const dexlinkApi = {
   startSession: (config: SessionConfig): Promise<SessionConnectionInfo> =>
     invoke('start_session', { config }),
   stopSession: (): Promise<void> => invoke('stop_session'),
-  onSessionEnded: (cb: (info: { reason: string }) => void): (() => void) => {
+  onSessionEnded: (cb: (info: { reason: string; wsUrl: string }) => void): (() => void) => {
     let unlisten: UnlistenFn | null = null;
     let active = true;
-    void listen<{ reason: string }>('session:ended', (event) => {
+    void listen<{ reason: string; wsUrl: string }>('session:ended', (event) => {
       if (active) cb(event.payload);
     }).then((fn) => {
       if (active) unlisten = fn;

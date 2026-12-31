@@ -1,3 +1,4 @@
+import { packTouchEvent, type BinaryControlSender } from './binaryControl';
 import {
   AKEY_ACTION,
   AMOTION_ACTION,
@@ -8,7 +9,7 @@ import {
 
 export type ControlSender = (payload: Record<string, unknown>) => void;
 
-const POINTER_ID_MOUSE = '-1';
+const POINTER_ID_MOUSE = -1;
 
 function mouseButtonMask(buttons: number): number {
   let mask = 0;
@@ -65,15 +66,9 @@ function mapMouseCoords(
   if (cr.width <= 0 || cr.height <= 0) return null;
   const relX = (e.clientX - cr.left) / cr.width;
   const relY = (e.clientY - cr.top) / cr.height;
-  if (relX < 0 || relX > 1 || relY < 0 || relY > 1) {
-    return {
-      x: Math.max(0, Math.min(screenW - 1, Math.round(relX * screenW))),
-      y: Math.max(0, Math.min(screenH - 1, Math.round(relY * screenH))),
-    };
-  }
   return {
-    x: Math.round(relX * screenW),
-    y: Math.round(relY * screenH),
+    x: Math.max(0, Math.min(screenW - 1, Math.round(relX * screenW))),
+    y: Math.max(0, Math.min(screenH - 1, Math.round(relY * screenH))),
   };
 }
 
@@ -86,9 +81,45 @@ export function attachInputHandlers(
   send: ControlSender,
   isInputBlocked: () => boolean,
   onToggleFullscreen: () => void,
+  sendBinary?: BinaryControlSender,
 ): () => void {
-  let isPressed = false;
+  const pressedKeys = new Map<string, number>();
+  let pressedButtons = 0;
+  let lastX = 0;
+  let lastY = 0;
   let lastMoveTs = 0;
+
+  const emitTouch = (
+    action: number,
+    x: number,
+    y: number,
+    screenW: number,
+    screenH: number,
+    pressure: number,
+    actionButton: number,
+    buttons: number,
+  ) => {
+    lastX = x;
+    lastY = y;
+    if (sendBinary) {
+      sendBinary(
+        packTouchEvent(action, POINTER_ID_MOUSE, x, y, screenW, screenH, pressure, actionButton, buttons),
+      );
+    } else {
+      send({
+        type: 'touch',
+        action,
+        pointerId: String(POINTER_ID_MOUSE),
+        x,
+        y,
+        screenW,
+        screenH,
+        pressure,
+        actionButton,
+        buttons,
+      });
+    }
+  };
 
   const onMouseDown = (e: MouseEvent) => {
     if (isInputBlocked()) return;
@@ -97,40 +128,37 @@ export function attachInputHandlers(
     const { width: screenW, height: screenH } = getResolution();
     const coords = mapMouseCoords(e, canvas, screenW, screenH);
     if (!coords) return;
-    isPressed = true;
-    send({
-      type: 'touch',
-      action: AMOTION_ACTION.DOWN,
-      pointerId: POINTER_ID_MOUSE,
-      x: coords.x,
-      y: coords.y,
+    pressedButtons |= mouseActionButton(e.button);
+    emitTouch(
+      AMOTION_ACTION.DOWN,
+      coords.x,
+      coords.y,
       screenW,
       screenH,
-      pressure: 1,
-      actionButton: mouseActionButton(e.button),
-      buttons: mouseButtonMask(e.buttons),
-    });
+      1,
+      mouseActionButton(e.button),
+      pressedButtons,
+    );
   };
 
   const onMouseUp = (e: MouseEvent) => {
-    if (isInputBlocked()) return;
+    const button = mouseActionButton(e.button);
+    if (!(pressedButtons & button)) return;
     e.preventDefault();
     const { width: screenW, height: screenH } = getResolution();
     const coords = mapMouseCoords(e, canvas, screenW, screenH);
     if (!coords) return;
-    isPressed = e.buttons !== 0;
-    send({
-      type: 'touch',
-      action: AMOTION_ACTION.UP,
-      pointerId: POINTER_ID_MOUSE,
-      x: coords.x,
-      y: coords.y,
+    pressedButtons &= ~button;
+    emitTouch(
+      AMOTION_ACTION.UP,
+      coords.x,
+      coords.y,
       screenW,
       screenH,
-      pressure: 0,
-      actionButton: mouseActionButton(e.button),
-      buttons: mouseButtonMask(e.buttons),
-    });
+      0,
+      mouseActionButton(e.button),
+      pressedButtons,
+    );
   };
 
   const onMouseMove = (e: MouseEvent) => {
@@ -141,18 +169,16 @@ export function attachInputHandlers(
     const { width: screenW, height: screenH } = getResolution();
     const coords = mapMouseCoords(e, canvas, screenW, screenH);
     if (!coords) return;
-    send({
-      type: 'touch',
-      action: isPressed || e.buttons !== 0 ? AMOTION_ACTION.MOVE : AMOTION_ACTION.HOVER_MOVE,
-      pointerId: POINTER_ID_MOUSE,
-      x: coords.x,
-      y: coords.y,
+    emitTouch(
+      pressedButtons ? AMOTION_ACTION.MOVE : AMOTION_ACTION.HOVER_MOVE,
+      coords.x,
+      coords.y,
       screenW,
       screenH,
-      pressure: isPressed || e.buttons !== 0 ? 1 : 0,
-      actionButton: 0,
-      buttons: mouseButtonMask(e.buttons),
-    });
+      pressedButtons ? 1 : 0,
+      0,
+      pressedButtons,
+    );
   };
 
   const onWheel = (e: WheelEvent) => {
@@ -184,7 +210,7 @@ export function attachInputHandlers(
     // F11 toggles desktop fullscreen cleanly
     if (e.code === 'F11') {
       e.preventDefault();
-      onToggleFullscreen();
+      if (!e.repeat) onToggleFullscreen();
       return;
     }
 
@@ -203,6 +229,7 @@ export function attachInputHandlers(
     const keycode = CODE_TO_ANDROID_KEY[e.code];
     if (keycode !== undefined) {
       e.preventDefault();
+      pressedKeys.set(e.code, keycode);
       send({
         type: 'key',
         action: AKEY_ACTION.DOWN,
@@ -214,13 +241,8 @@ export function attachInputHandlers(
   };
 
   const onKeyUp = (e: KeyboardEvent) => {
-    if (isInputBlocked()) return;
-    if (e.code === 'F11') return;
-    const hasShortcutMod = e.ctrlKey || e.altKey || e.metaKey;
-    if (!hasShortcutMod && e.key.length === 1 && e.code !== 'Space') {
-      return;
-    }
-    const keycode = CODE_TO_ANDROID_KEY[e.code];
+    const keycode = pressedKeys.get(e.code);
+    pressedKeys.delete(e.code);
     if (keycode !== undefined) {
       e.preventDefault();
       send({
@@ -233,6 +255,20 @@ export function attachInputHandlers(
     }
   };
 
+  const releaseAll = () => {
+    for (const keycode of pressedKeys.values()) {
+      send({ type: 'key', action: AKEY_ACTION.UP, keycode, repeat: 0, metaState: 0 });
+    }
+    pressedKeys.clear();
+    const { width, height } = getResolution();
+    while (pressedButtons) {
+      const button = pressedButtons & -pressedButtons;
+      pressedButtons &= ~button;
+      emitTouch(AMOTION_ACTION.UP, lastX, lastY, width, height, 0, button, pressedButtons);
+    }
+  };
+
+  window.addEventListener('blur', releaseAll);
   canvas.addEventListener('mousedown', onMouseDown);
   window.addEventListener('mouseup', onMouseUp);
   canvas.addEventListener('mousemove', onMouseMove);
@@ -242,6 +278,8 @@ export function attachInputHandlers(
   window.addEventListener('keyup', onKeyUp);
 
   return () => {
+    releaseAll();
+    window.removeEventListener('blur', releaseAll);
     canvas.removeEventListener('mousedown', onMouseDown);
     window.removeEventListener('mouseup', onMouseUp);
     canvas.removeEventListener('mousemove', onMouseMove);

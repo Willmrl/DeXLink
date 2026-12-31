@@ -13,7 +13,9 @@ export interface DeviceInfo {
   connectionType: 'usb' | 'wifi';
 }
 
-export type SessionMode = 'dex' | 'mirror';
+export type SessionMode = 'dex' | 'mirror' | 'game';
+export type GameDisplaySource = 'mirror' | 'dex';
+export type GameInputMode = 'uhid' | 'keymap';
 
 export interface SessionConfig {
   serial: string;
@@ -28,9 +30,12 @@ export interface SessionConfig {
   turnScreenOff: boolean;
   flexDisplay: boolean;
   androidMajor?: number;
+  gameDisplay?: GameDisplaySource;
+  gameInputMode?: GameInputMode;
 }
 
 export interface SessionConnectionInfo {
+  serial: string;
   wsUrl: string;
   token: string;
   mode: SessionMode;
@@ -40,6 +45,31 @@ export interface SessionConnectionInfo {
   audio: boolean;
   flexDisplay: boolean;
   deviceName: string;
+  gameMode: boolean;
+  gameInputMode: GameInputMode;
+  lowLatency: boolean;
+}
+
+export interface KeymapZone {
+  x: number;
+  y: number;
+  radius: number;
+}
+
+export interface KeymapButton {
+  id: string;
+  code: string; // KeyboardEvent.code or 'LMB' | 'RMB' | 'MMB'
+  label: string;
+  x: number;
+  y: number;
+}
+
+export interface KeymapProfile {
+  id: 'fps' | 'moba' | 'custom';
+  name: string;
+  joystick: KeymapZone;
+  lookZone: KeymapZone | null;
+  buttons: KeymapButton[];
 }
 
 export interface RemoteFileEntry {

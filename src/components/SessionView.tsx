@@ -1,12 +1,16 @@
 import {
   ArrowLeft,
   Camera,
+  Crosshair,
   FolderOpen,
+  Gamepad2,
   Home,
+  Keyboard,
   Layers,
   Maximize2,
   Minimize2,
   Moon,
+  MousePointer2,
   PowerOff,
   RotateCw,
   Sun,
@@ -15,12 +19,21 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import type { SessionConnectionInfo } from '../types';
 import { dexlinkApi } from '../api/bridge';
 import { OpusAudioPlayer } from '../decoder/audioDecoder';
 import { HardwareVideoDecoder, type StreamStats } from '../decoder/videoDecoder';
+import { attachGameInputHandlers, type GameInputHandle } from '../input/gameInputHandler';
 import { attachInputHandlers } from '../input/inputHandler';
+import {
+  getDefaultProfiles,
+  loadKeymapProfiles,
+  loadSensitivity,
+  saveKeymapProfiles,
+  saveSensitivity,
+} from '../input/keymapPresets';
+import type { GameInputMode, KeymapProfile, SessionConnectionInfo } from '../types';
 import { FileDrawer } from './FileDrawer';
+import { KeymapOverlay } from './KeymapOverlay';
 
 const WS_CHANNEL_VIDEO = 0x01;
 const WS_CHANNEL_AUDIO = 0x02;
@@ -42,12 +55,15 @@ export function SessionView({
 }: SessionViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const wsRef = useRef<WebSocket | null>(null);
+  const disconnectRef = useRef(onDisconnect);
+  disconnectRef.current = onDisconnect;
+  const gameHandleRef = useRef<GameInputHandle | null>(null);
   const fileDrawerOpenRef = useRef(false);
 
   const [stats, setStats] = useState<StreamStats>({
     fps: 0,
     mbps: 0,
+    decodeMs: 0,
     width: session.width,
     height: session.height,
   });
@@ -60,6 +76,26 @@ export function SessionView({
   const [draggingFiles, setDraggingFiles] = useState(false);
   const [toolbarExpanded, setToolbarExpanded] = useState(false);
 
+  // Game Mode state
+  const [gameInputMode, setGameInputMode] = useState<GameInputMode>(session.gameInputMode || 'uhid');
+  const [pointerLocked, setPointerLocked] = useState(false);
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [sensitivity, setSensitivity] = useState<number>(loadSensitivity);
+  const [profiles, setProfiles] = useState<Record<KeymapProfile['id'], KeymapProfile>>(loadKeymapProfiles);
+  const [activeProfileId, setActiveProfileId] = useState<KeymapProfile['id']>('fps');
+
+  const gameInputModeRef = useRef<GameInputMode>(gameInputMode);
+  const editorOpenRef = useRef<boolean>(editorOpen);
+  const sensitivityRef = useRef<number>(sensitivity);
+  const profilesRef = useRef(profiles);
+  profilesRef.current = profiles;
+  const activeProfileRef = useRef<KeymapProfile>(profiles[activeProfileId]);
+
+  gameInputModeRef.current = gameInputMode;
+  editorOpenRef.current = editorOpen;
+  sensitivityRef.current = sensitivity;
+  activeProfileRef.current = profiles[activeProfileId];
+
   const audioPlayerRef = useRef<OpusAudioPlayer | null>(null);
   fileDrawerOpenRef.current = drawerOpen;
 
@@ -69,13 +105,38 @@ export function SessionView({
   };
 
   useEffect(() => {
+    if (editorOpen || drawerOpen) gameHandleRef.current?.releaseAll();
+  }, [editorOpen, drawerOpen]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => saveKeymapProfiles(profiles), 180);
+    return () => clearTimeout(timer);
+  }, [profiles]);
+
+  useEffect(() => () => saveKeymapProfiles(profilesRef.current), []);
+
+  const connect = () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
+    let lastRecovery = -Infinity;
+    const firstFrameTimer = window.setTimeout(() => {
+      onToast('Video başlatılamadı. Cihaz ve codec ayarlarını kontrol edin.');
+      disconnectRef.current();
+    }, 15000);
+
     const videoDecoder = new HardwareVideoDecoder(canvas, session.codec, {
-      onStats: (s) => {
-        setStats(s);
-        if (s.fps > 0) setWaitingFrame(false);
+      lowLatency: session.lowLatency,
+      onStats: setStats,
+      onFirstFrame: () => {
+        window.clearTimeout(firstFrameTimer);
+        setWaitingFrame(false);
+      },
+      onRecovery: () => {
+        const now = performance.now();
+        if (now - lastRecovery < 1000) return;
+        lastRecovery = now;
+        sendControl({ type: 'reset_video' });
       },
       onResize: (w, h) => {
         setStats((prev) => ({ ...prev, width: w, height: h }));
@@ -83,18 +144,70 @@ export function SessionView({
     });
     videoDecoder.setSessionSize(session.width, session.height);
 
-    const audioPlayer = new OpusAudioPlayer();
+    const audioPlayer = new OpusAudioPlayer(session.lowLatency);
     audioPlayerRef.current = audioPlayer;
 
     const ws = new WebSocket(`${session.wsUrl}?token=${encodeURIComponent(session.token)}`);
     ws.binaryType = 'arraybuffer';
-    wsRef.current = ws;
+    ws.onclose = () => {
+      onToast('Akış bağlantısı kesildi');
+      disconnectRef.current();
+    };
 
     const sendControl = (payload: Record<string, unknown>) => {
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify(payload));
       }
     };
+
+    const sendBinary = (data: Uint8Array) => {
+      if (ws.readyState === WebSocket.OPEN) {
+        // Only motion is replaceable. Never discard button or key transitions.
+        if (ws.bufferedAmount > 64 * 1024 &&
+            ((data[0] === 0x12 && (data[1] === 2 || data[1] === 7)) ||
+             (data[0] === 0x10 && (data[2] || data[3] || data[4] || data[5])))) return;
+        ws.send(data);
+      }
+    };
+
+    let detachInput: () => void = () => {};
+
+    const attachInputs = () => {
+      if (session.gameMode) {
+        const handle = attachGameInputHandlers({
+          canvas,
+          getResolution: () => videoDecoder.getResolution(),
+          send: sendControl,
+          sendBinary,
+          getInputMode: () => gameInputModeRef.current,
+          getProfile: () => activeProfileRef.current,
+          getSensitivity: () => sensitivityRef.current,
+          isEditorOpen: () => editorOpenRef.current || fileDrawerOpenRef.current,
+          onPointerLockChange: setPointerLocked,
+          onToggleEditor: () => {
+            if (gameInputModeRef.current !== 'keymap') return;
+            setEditorOpen((v) => !v);
+          },
+          onToggleFullscreen: () => void toggleFullscreen(),
+        });
+        gameHandleRef.current = handle;
+        detachInput = () => {
+          handle.detach();
+          gameHandleRef.current = null;
+        };
+      } else {
+        detachInput = attachInputHandlers(
+          canvas,
+          () => videoDecoder.getResolution(),
+          sendControl,
+          () => fileDrawerOpenRef.current,
+          () => void toggleFullscreen(),
+          sendBinary,
+        );
+      }
+    };
+
+    ws.onopen = attachInputs;
 
     ws.onmessage = (event) => {
       if (typeof event.data === 'string') {
@@ -106,8 +219,8 @@ export function SessionView({
           };
           if (msg.type === 'video-session' && msg.width && msg.height) {
             videoDecoder.setSessionSize(msg.width, msg.height);
-            setWaitingFrame(false);
           } else if (msg.type === 'audio-disabled') {
+            audioPlayer.dispose();
             setAudioAvailable(false);
           }
         } catch {
@@ -127,22 +240,13 @@ export function SessionView({
       const payload = new Uint8Array(buf, 10);
 
       if (channel === WS_CHANNEL_VIDEO) {
-        if (!isConfig && isKeyFrame) setWaitingFrame(false);
         videoDecoder.pushPacket(isConfig, isKeyFrame, pts, payload);
       } else if (channel === WS_CHANNEL_AUDIO) {
         audioPlayer.pushPacket(isConfig, pts, payload);
       }
     };
 
-    const detachInput = attachInputHandlers(
-      canvas,
-      () => videoDecoder.getResolution(),
-      sendControl,
-      () => fileDrawerOpenRef.current,
-      () => void toggleFullscreen(),
-    );
-
-    // Flex display dynamic resize observer for true desktop-like DeX windowing
+    // Flex display dynamic resize observer (physical pixels, skip initial mount)
     let resizeTimer: number | null = null;
     let lastSentW = Math.round(session.width / 8) * 8;
     let lastSentH = Math.round(session.height / 8) * 8;
@@ -151,7 +255,6 @@ export function SessionView({
     if (session.mode === 'dex' && session.flexDisplay && containerRef.current) {
       let initialized = false;
       observer = new ResizeObserver((entries) => {
-        // Skip the initial mount measurement so the user's chosen resolution stays intact
         if (!initialized) {
           initialized = true;
           return;
@@ -167,8 +270,8 @@ export function SessionView({
           400,
           Math.min(2160, Math.round((entry.contentRect.height * dpr) / 8) * 8),
         );
-        if (Math.abs(w - lastSentW) < 24 && Math.abs(h - lastSentH) < 24) return;
         if (resizeTimer !== null) clearTimeout(resizeTimer);
+        if (Math.abs(w - lastSentW) < 24 && Math.abs(h - lastSentH) < 24) return;
         resizeTimer = window.setTimeout(() => {
           lastSentW = w;
           lastSentH = h;
@@ -178,7 +281,7 @@ export function SessionView({
       observer.observe(containerRef.current);
     }
 
-    const offDrop = dexlinkApi.onFileDrop((evt) => {
+    const offDrop = session.gameMode ? null : dexlinkApi.onFileDrop((evt) => {
       if (evt.type === 'enter') {
         setDraggingFiles(true);
       } else if (evt.type === 'leave') {
@@ -202,17 +305,50 @@ export function SessionView({
     canvas.focus();
 
     return () => {
-      offDrop();
+      clearTimeout(firstFrameTimer);
+      ws.onopen = ws.onmessage = ws.onclose = null;
+      offDrop?.();
       if (resizeTimer !== null) clearTimeout(resizeTimer);
       observer?.disconnect();
       detachInput();
       ws.close();
-      wsRef.current = null;
       audioPlayer.dispose();
       audioPlayerRef.current = null;
       videoDecoder.dispose();
     };
+  };
+
+  useEffect(() => {
+    // React StrictMode remounts effects synchronously. Open only one socket per session.
+    let cleanup: (() => void) | undefined;
+    const timer = window.setTimeout(() => { cleanup = connect(); }, 0);
+    return () => {
+      window.clearTimeout(timer);
+      cleanup?.();
+    };
   }, [session, serial, onToast]);
+
+  const handleSwitchGameMode = (next: GameInputMode) => {
+    setGameInputMode(next);
+    if (next !== 'keymap') setEditorOpen(false);
+    gameHandleRef.current?.switchMode(next);
+    onToast(next === 'uhid' ? 'Gerçek HID (UHID) modu aktif' : 'Dokunmatik tuş eşleme aktif');
+  };
+
+  const handleUpdateSensitivity = (val: number) => {
+    setSensitivity(val);
+    saveSensitivity(val);
+  };
+
+  const handleUpdateProfile = (next: KeymapProfile) => {
+    setProfiles((prev) => ({ ...prev, [next.id]: next }));
+  };
+
+  const handleResetProfile = () => {
+    const defaults = getDefaultProfiles();
+    handleUpdateProfile(defaults[activeProfileId]);
+    onToast(`${defaults[activeProfileId].name} profili sıfırlandı`);
+  };
 
   const handleToggleMute = () => {
     const next = !muted;
@@ -223,7 +359,13 @@ export function SessionView({
   const handleToggleScreenOff = async () => {
     const next = !screenOff;
     setScreenOff(next);
-    await dexlinkApi.setDisplayPower(!next);
+    try {
+      await dexlinkApi.setDisplayPower(!next);
+    } catch (err) {
+      setScreenOff(!next);
+      onToast(String(err));
+      return;
+    }
     onToast(next ? 'Telefon ekranı kapatıldı' : 'Telefon ekranı açıldı');
   };
 
@@ -231,7 +373,15 @@ export function SessionView({
     const canvas = canvasRef.current;
     if (!canvas) return;
     try {
-      const dataUrl = canvas.toDataURL('image/png');
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        canvas.toBlob((blob) => {
+          if (!blob) return reject(new Error('PNG oluşturulamadı'));
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = () => reject(reader.error);
+          reader.readAsDataURL(blob);
+        }, 'image/png');
+      });
       await dexlinkApi.saveScreenshot(dataUrl);
       onToast('Ekran görüntüsü kaydedildi');
     } catch {
@@ -250,24 +400,109 @@ export function SessionView({
       {waitingFrame && (
         <div className="session-loading">
           <div className="loader-ring" />
-          <p>{session.mode === 'dex' ? 'Samsung DeX başlatılıyor...' : 'Ekran bağlantısı kuruluyor...'}</p>
+          <p>
+            {session.gameMode
+              ? 'Oyun modu başlatılıyor...'
+              : session.mode === 'dex'
+                ? 'Samsung DeX başlatılıyor...'
+                : 'Ekran bağlantısı kuruluyor...'}
+          </p>
         </div>
       )}
 
-      {/* Subtle hover-expandable floating pill */}
+      {/* Keymap Overlay (HUD hints + F9 interactive editor) */}
+      {session.gameMode && gameInputMode === 'keymap' && !waitingFrame && (
+        <KeymapOverlay
+          videoWidth={stats.width}
+          videoHeight={stats.height}
+          profile={profiles[activeProfileId]}
+          allProfiles={profiles}
+          editing={editorOpen}
+          sensitivity={sensitivity}
+          onChangeSensitivity={handleUpdateSensitivity}
+          onSelectProfile={setActiveProfileId}
+          onUpdateProfile={handleUpdateProfile}
+          onResetProfile={handleResetProfile}
+          onCloseEditor={() => setEditorOpen(false)}
+        />
+      )}
+
+      {/* Subtle Pointer Lock hint while unlocked in Game Mode */}
+      {session.gameMode && !waitingFrame && !pointerLocked && !editorOpen && (
+        <div className="game-lock-hint">
+          <Crosshair size={13} />
+          <span>
+            İmleci kilitlemek için ekrana tıklayın · <strong>F8 / Alt</strong>
+            {gameInputMode === 'keymap' && (
+              <>
+                {' '}· Tuşları düzenle <strong>F9</strong>
+              </>
+            )}
+          </span>
+        </div>
+      )}
+
+      {/* Hover-expandable floating toolbar */}
       <div
-        className={`floating-toolbar-wrap ${toolbarExpanded || drawerOpen ? 'expanded' : ''}`}
+        className={`floating-toolbar-wrap ${toolbarExpanded || drawerOpen || editorOpen ? 'expanded' : ''}`}
         onMouseEnter={() => setToolbarExpanded(true)}
         onMouseLeave={() => setToolbarExpanded(false)}
       >
         <div className="floating-pill-handle">
           <span className="status-dot live" />
           <span className="pill-stats">
-            {stats.fps} FPS · {stats.width}×{stats.height}
+            {session.gameMode ? `${gameInputMode === 'uhid' ? 'HID' : 'KEYMAP'} · ` : ''}
+            {stats.fps} FPS
+            {stats.decodeMs > 0 ? ` · ${stats.decodeMs} ms` : ''} · {stats.width}×{stats.height}
           </span>
         </div>
 
         <div className="floating-toolbar">
+          {session.gameMode && (
+            <>
+              <div className="tb-group">
+                <button
+                  className={`tb-pill ${gameInputMode === 'uhid' ? 'active' : ''}`}
+                  title="Gerçek USB HID fare & klavye (Minecraft, Roblox, bulut oyunları)"
+                  onClick={() => handleSwitchGameMode('uhid')}
+                >
+                  <MousePointer2 size={13} />
+                  <span>HID</span>
+                </button>
+                <button
+                  className={`tb-pill ${gameInputMode === 'keymap' ? 'active' : ''}`}
+                  title="Dokunmatik tuş eşleme (PUBG, Brawl Stars, CODM)"
+                  onClick={() => handleSwitchGameMode('keymap')}
+                >
+                  <Gamepad2 size={13} />
+                  <span>Tuş Eşleme</span>
+                </button>
+                {gameInputMode === 'keymap' && (
+                  <button
+                    className={`tb-btn ${editorOpen ? 'active' : ''}`}
+                    title="Tuş düzenleyici (F9)"
+                    onClick={() => setEditorOpen((v) => !v)}
+                  >
+                    <Keyboard size={15} />
+                  </button>
+                )}
+              </div>
+              <div className="tb-divider" />
+              <div className="tb-sens" title="Fare hassasiyeti">
+                <span>{sensitivity.toFixed(1)}x</span>
+                <input
+                  type="range"
+                  min="0.2"
+                  max="3"
+                  step="0.1"
+                  value={sensitivity}
+                  onChange={(e) => handleUpdateSensitivity(Number.parseFloat(e.target.value))}
+                />
+              </div>
+              <div className="tb-divider" />
+            </>
+          )}
+
           <div className="tb-group">
             <button
               className="tb-btn"
@@ -346,7 +581,7 @@ export function SessionView({
           <div className="tb-divider" />
 
           <div className="tb-stats" title="Canlı akış bilgisi">
-            {stats.fps} FPS · {stats.mbps} Mbps
+            {stats.fps} FPS{stats.decodeMs > 0 ? ` · ${stats.decodeMs} ms` : ''} · {stats.mbps} Mbps
           </div>
 
           <button

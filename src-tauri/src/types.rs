@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceInfo {
     pub serial: String,
@@ -33,11 +33,16 @@ pub struct SessionConfig {
     pub flex_display: bool,
     #[serde(default)]
     pub android_major: Option<u32>,
+    #[serde(default)]
+    pub game_display: Option<String>,
+    #[serde(default)]
+    pub game_input_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionConnectionInfo {
+    pub serial: String,
     pub ws_url: String,
     pub token: String,
     pub mode: String,
@@ -47,6 +52,9 @@ pub struct SessionConnectionInfo {
     pub audio: bool,
     pub flex_display: bool,
     pub device_name: String,
+    pub game_mode: bool,
+    pub game_input_mode: String,
+    pub low_latency: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,14 +98,6 @@ pub struct WirelessActionResult {
     pub success: bool,
     pub message: String,
     pub address: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct StreamPacketMeta {
-    pub is_config: bool,
-    pub is_key_frame: bool,
-    pub pts: u64,
-    pub data: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -6,7 +6,7 @@ mod server;
 mod stream_ws;
 mod types;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,12 +14,12 @@ use arboard::Clipboard;
 use base64::Engine;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{mpsc, Mutex};
+use tokio::time::timeout;
 
 use crate::adb::{
     apply_dex_tweaks as adb_apply_tweaks, connect_wireless as adb_connect_wireless,
-    disconnect_wireless as adb_disconnect_wireless,
-    discover_mdns_services as adb_discover_mdns,
+    disconnect_wireless as adb_disconnect_wireless, discover_mdns_services as adb_discover_mdns,
     enable_wireless_from_usb as adb_enable_wireless_from_usb, find_adb_path,
     get_adb_status as adb_get_status, list_devices, list_remote_files,
     pair_wireless as adb_pair_wireless, pull_file as adb_pull_file, push_file as adb_push_file,
@@ -27,7 +27,8 @@ use crate::adb::{
 };
 use crate::protocol::{
     control_msg, encode_empty_control, encode_keycode, encode_resize_display, encode_scan_file,
-    encode_set_clipboard, encode_set_display_power, ClientEvent, ScrcpyClient,
+    encode_set_clipboard, encode_set_display_power, encode_uhid_destroy, LifecycleEvent,
+    ScrcpyClient, HID_ID_KEYBOARD, HID_ID_MOUSE,
 };
 use crate::server::{start_server, ServerHandle};
 use crate::stream_ws::StreamBridge;
@@ -38,16 +39,17 @@ use crate::types::{
 
 struct ActiveSession {
     serial: String,
+    game_mode: bool,
+    screen_task: Option<tokio::task::JoinHandle<()>>,
     server: ServerHandle,
     client: ScrcpyClient,
     bridge: StreamBridge,
     event_task: tokio::task::JoinHandle<()>,
-    clip_task: tokio::task::JoinHandle<()>,
+    clip_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 struct AppState {
     session: Arc<Mutex<Option<ActiveSession>>>,
-    session_active: Arc<AtomicBool>,
     last_clip: Arc<Mutex<String>>,
     clip_seq: Arc<AtomicU64>,
 }
@@ -56,25 +58,38 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             session: Arc::new(Mutex::new(None)),
-            session_active: Arc::new(AtomicBool::new(false)),
             last_clip: Arc::new(Mutex::new(String::new())),
             clip_seq: Arc::new(AtomicU64::new(1)),
         }
     }
 }
 
-async fn teardown_session(state: &AppState, app: Option<&AppHandle>, notify_reason: Option<String>) {
-    let taken = state.session.lock().await.take();
-    state.session_active.store(false, Ordering::SeqCst);
-    if let Some(mut sess) = taken {
-        sess.clip_task.abort();
-        sess.event_task.abort();
-        sess.bridge.close();
-        sess.client.close();
-        sess.server.stop().await;
+impl ActiveSession {
+    async fn stop(mut self, from_event: bool) {
+        if !from_event {
+            self.event_task.abort();
+        }
+        if let Some(task) = self.screen_task {
+            task.abort();
+        }
+        if let Some(task) = self.clip_task {
+            task.abort();
+        }
+        self.bridge.close();
+        if self.game_mode && self.client.control_tx.capacity() >= 2 {
+            for id in [HID_ID_KEYBOARD, HID_ID_MOUSE] {
+                let _ = self.client.control_tx.try_send(encode_uhid_destroy(id));
+            }
+        }
+        self.client.close().await;
+        self.server.stop().await;
     }
-    if let (Some(handle), Some(reason)) = (app, notify_reason) {
-        let _ = handle.emit("session:ended", serde_json::json!({ "reason": reason }));
+}
+
+async fn teardown_session(state: &AppState) {
+    let mut slot = state.session.lock().await;
+    if let Some(session) = slot.take() {
+        session.stop(false).await;
     }
 }
 
@@ -165,132 +180,182 @@ async fn open_projection_settings() -> Result<(), String> {
     Ok(())
 }
 
+fn clipboard_sequence() -> u32 {
+    #[cfg(windows)]
+    {
+        // SAFETY: GetClipboardSequenceNumber takes no arguments and needs no open clipboard.
+        unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 #[tauri::command]
 async fn start_session(
     app: AppHandle,
     state: State<'_, AppState>,
     config: SessionConfig,
 ) -> Result<SessionConnectionInfo, String> {
-    let adb_path = find_adb_path()
-        .await
-        .ok_or_else(|| "ADB bulunamadı. Lütfen Android platform-tools kurulu olduğundan emin olun.".to_string())?;
+    let adb_path = find_adb_path().await.ok_or_else(|| {
+        "ADB bulunamadı. Lütfen Android platform-tools kurulu olduğundan emin olun.".to_string()
+    })?;
 
-    teardown_session(&state, None, None).await;
-
+    // Serialize starts, explicit stops and device disconnects through publication.
+    let mut slot = state.session.lock().await;
+    if slot.is_some() {
+        return Err("Zaten açık bir oturum var.".into());
+    }
     let mut server = start_server(&adb_path, &config).await?;
-    let client = match ScrcpyClient::connect(server.port, config.audio).await {
-        Ok(c) => c,
+    let (media_tx, media_rx) = mpsc::channel(12);
+    let (events, mut rx) = mpsc::channel(16);
+    let connect = ScrcpyClient::connect(server.port, config.audio, media_tx, events.clone());
+    let client = match timeout(Duration::from_secs(18), connect)
+        .await
+        .unwrap_or_else(|_| Err("scrcpy bağlantısı zaman aşımına uğradı".into()))
+    {
+        Ok(client) => client,
         Err(e) => {
             server.stop().await;
             return Err(e);
         }
     };
-
-    let bridge = match StreamBridge::start(client.events_tx.subscribe(), client.control_tx.clone()).await {
+    let bridge = match StreamBridge::start(media_rx, client.control_tx.clone(), events).await {
         Ok(b) => b,
         Err(e) => {
-            let mut c = client;
-            c.close();
+            client.close().await;
             server.stop().await;
             return Err(e);
         }
     };
 
-    if config.turn_screen_off {
+    let screen_task = config.turn_screen_off.then(|| {
         let tx = client.control_tx.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(600)).await;
-            let _ = tx.send(encode_set_display_power(false));
-        });
-    }
+            let _ = tx.send(encode_set_display_power(false)).await;
+        })
+    });
 
-    // Listen for phone clipboard & disconnect events
+    let is_game_mode = config.mode == "game";
+    // Seed the cache before either sync direction starts.
+    *state.last_clip.lock().await = if is_game_mode {
+        String::new()
+    } else {
+        tokio::task::spawn_blocking(|| {
+            Clipboard::new()
+                .and_then(|mut cb| cb.get_text())
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
+    };
+
+    // Listen ONLY to low-frequency lifecycle events (clipboard + disconnect)
     let event_task = {
-        let mut rx = client.events_tx.subscribe();
+        let session_url = bridge.url.clone();
         let app_h = app.clone();
         let last_clip = state.last_clip.clone();
         let sess_arc = state.session.clone();
-        let active_flag = state.session_active.clone();
         tokio::spawn(async move {
             loop {
                 match rx.recv().await {
-                    Ok(ClientEvent::Clipboard(text)) => {
+                    Some(LifecycleEvent::Clipboard(text)) => {
                         let mut guard = last_clip.lock().await;
                         if !text.is_empty() && *guard != text {
-                            *guard = text.clone();
-                            drop(guard);
                             let snippet: String = text.chars().take(80).collect();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                if let Ok(mut cb) = Clipboard::new() {
-                                    let _ = cb.set_text(text);
-                                }
+                            let synced = tokio::task::spawn_blocking(move || {
+                                Clipboard::new()
+                                    .and_then(|mut cb| cb.set_text(text.as_str()))
+                                    .ok()
+                                    .map(|_| text)
                             })
                             .await;
-                            let _ = app_h.emit("clipboard:synced", snippet);
+                            if let Ok(Some(text)) = synced {
+                                *guard = text;
+                                drop(guard);
+                                let _ = app_h.emit("clipboard:synced", snippet);
+                            }
                         }
                     }
-                    Ok(ClientEvent::Disconnected(reason)) => {
+                    Some(LifecycleEvent::Disconnected(reason)) => {
                         let msg = if reason == "video" {
                             "Video bağlantısı kesildi"
                         } else {
                             "Bağlantı kesildi"
                         };
-                        let taken = sess_arc.lock().await.take();
-                        active_flag.store(false, Ordering::SeqCst);
-                        if let Some(mut sess) = taken {
-                            sess.clip_task.abort();
-                            sess.bridge.close();
-                            sess.client.close();
-                            sess.server.stop().await;
+                        let mut slot = sess_arc.lock().await;
+                        if slot.as_ref().is_some_and(|s| s.bridge.url == session_url) {
+                            if let Some(session) = slot.take() {
+                                session.stop(true).await;
+                            }
+                            let _ = app_h.emit(
+                                "session:ended",
+                                serde_json::json!({
+                                    "reason": msg, "wsUrl": session_url
+                                }),
+                            );
                         }
-                        let _ = app_h.emit("session:ended", serde_json::json!({ "reason": msg }));
                         break;
                     }
-                    Ok(_) => {}
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    None => break,
                 }
             }
         })
     };
 
-    // Windows clipboard watcher (PC -> phone)
-    let clip_task = {
+    // Windows clipboard watcher (disabled in Game Mode to avoid OpenClipboard micro-stutters)
+    let clip_task = (!is_game_mode).then(|| {
         let tx = client.control_tx.clone();
         let last_clip = state.last_clip.clone();
         let seq = state.clip_seq.clone();
-        if let Ok(initial) = tokio::task::spawn_blocking(|| {
-            Clipboard::new().and_then(|mut cb| cb.get_text()).unwrap_or_default()
-        })
-        .await
-        {
-            *last_clip.lock().await = initial;
-        }
         tokio::spawn(async move {
+            let mut last_sequence = 0;
             loop {
                 tokio::time::sleep(Duration::from_millis(450)).await;
-                let Ok(current) = tokio::task::spawn_blocking(|| {
-                    Clipboard::new().and_then(|mut cb| cb.get_text()).unwrap_or_default()
+                let sequence = clipboard_sequence();
+                if sequence != 0 && sequence == last_sequence {
+                    continue;
+                }
+                let Ok(Ok(current)) = tokio::task::spawn_blocking(|| {
+                    Clipboard::new().and_then(|mut cb| cb.get_text())
                 })
                 .await
                 else {
                     continue;
                 };
+                last_sequence = sequence;
                 if current.is_empty() {
                     continue;
                 }
                 let mut guard = last_clip.lock().await;
+                if sequence != 0 && sequence != clipboard_sequence() {
+                    continue;
+                }
                 if *guard != current {
                     *guard = current.clone();
                     drop(guard);
                     let next_seq = seq.fetch_add(1, Ordering::Relaxed) + 1;
-                    let _ = tx.send(encode_set_clipboard(next_seq, false, &current));
+                    if tx
+                        .send(encode_set_clipboard(next_seq, false, &current))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             }
         })
-    };
+    });
+
+    let game_input_mode = config
+        .game_input_mode
+        .clone()
+        .unwrap_or_else(|| "uhid".to_string());
 
     let info = SessionConnectionInfo {
+        serial: config.serial.clone(),
         ws_url: bridge.url.clone(),
         token: bridge.token.clone(),
         mode: config.mode,
@@ -304,65 +369,89 @@ async fn start_session(
         } else {
             client.device_name.clone()
         },
+        game_mode: is_game_mode,
+        game_input_mode,
+        low_latency: is_game_mode,
     };
 
-    *state.session.lock().await = Some(ActiveSession {
+    *slot = Some(ActiveSession {
+        screen_task,
         serial: config.serial,
+        game_mode: is_game_mode,
         server,
         client,
         bridge,
         event_task,
         clip_task,
     });
-    state.session_active.store(true, Ordering::SeqCst);
 
     Ok(info)
 }
 
 #[tauri::command]
 async fn stop_session(state: State<'_, AppState>) -> Result<(), String> {
-    teardown_session(&state, None, None).await;
+    teardown_session(&state).await;
     Ok(())
 }
 
 #[tauri::command]
 async fn set_display_power(state: State<'_, AppState>, on: bool) -> Result<(), String> {
-    if let Some(sess) = state.session.lock().await.as_ref() {
-        sess.client.send(encode_set_display_power(on));
-    }
-    Ok(())
+    let tx = {
+        let mut slot = state.session.lock().await;
+        let sess = slot.as_mut().ok_or("Bağlı cihaz yok")?;
+        if let Some(task) = sess.screen_task.take() {
+            task.abort();
+        }
+        sess.client.control_tx.clone()
+    };
+    tx.send(encode_set_display_power(on))
+        .await
+        .map_err(|_| "Bağlantı kesildi".into())
+}
+
+async fn send_control(state: &AppState, data: Vec<u8>) -> Result<(), String> {
+    let tx = state
+        .session
+        .lock()
+        .await
+        .as_ref()
+        .ok_or("Bağlı cihaz yok")?
+        .client
+        .control_tx
+        .clone();
+    tx.send(data).await.map_err(|_| "Bağlantı kesildi".into())
 }
 
 #[tauri::command]
 async fn resize_display(state: State<'_, AppState>, width: u32, height: u32) -> Result<(), String> {
-    if let Some(sess) = state.session.lock().await.as_ref() {
-        sess.client.send(encode_resize_display(width, height));
-    }
-    Ok(())
+    send_control(&state, encode_resize_display(width, height)).await
 }
 
 #[tauri::command]
 async fn send_nav_key(state: State<'_, AppState>, key: String) -> Result<(), String> {
-    if let Some(sess) = state.session.lock().await.as_ref() {
-        if key == "rotate" {
-            sess.client.send(encode_empty_control(control_msg::ROTATE_DEVICE));
-            return Ok(());
+    let code = match key.as_str() {
+        "rotate" => {
+            return send_control(&state, encode_empty_control(control_msg::ROTATE_DEVICE)).await
         }
-        let code = match key.as_str() {
-            "back" => 4,
-            "home" => 3,
-            _ => 187,
-        };
-        sess.client.send(encode_keycode(0, code, 0, 0));
-        sess.client.send(encode_keycode(1, code, 0, 0));
-    }
-    Ok(())
+        "back" => 4,
+        "home" => 3,
+        "recents" => 187,
+        _ => return Err("Geçersiz tuş".into()),
+    };
+    let mut pair = encode_keycode(0, code, 0, 0);
+    pair.extend(encode_keycode(1, code, 0, 0));
+    send_control(&state, pair).await
 }
 
 #[tauri::command]
-async fn sync_clipboard_to_phone(state: State<'_, AppState>, paste: Option<bool>) -> Result<(), String> {
+async fn sync_clipboard_to_phone(
+    state: State<'_, AppState>,
+    paste: Option<bool>,
+) -> Result<(), String> {
     let text = tokio::task::spawn_blocking(|| {
-        Clipboard::new().and_then(|mut cb| cb.get_text()).unwrap_or_default()
+        Clipboard::new()
+            .and_then(|mut cb| cb.get_text())
+            .unwrap_or_default()
     })
     .await
     .unwrap_or_default();
@@ -371,10 +460,11 @@ async fn sync_clipboard_to_phone(state: State<'_, AppState>, paste: Option<bool>
     }
     *state.last_clip.lock().await = text.clone();
     let seq = state.clip_seq.fetch_add(1, Ordering::Relaxed) + 1;
-    if let Some(sess) = state.session.lock().await.as_ref() {
-        sess.client.send(encode_set_clipboard(seq, paste.unwrap_or(false), &text));
-    }
-    Ok(())
+    send_control(
+        &state,
+        encode_set_clipboard(seq, paste.unwrap_or(false), &text),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -426,8 +516,15 @@ async fn push_files(
             continue;
         }
         let remote = adb_push_file(&target, &local, &dir).await?;
-        if let Some(sess) = state.session.lock().await.as_ref() {
-            sess.client.send(encode_scan_file(&remote));
+        let tx = state
+            .session
+            .lock()
+            .await
+            .as_ref()
+            .filter(|s| s.serial == target)
+            .map(|s| s.client.control_tx.clone());
+        if let Some(tx) = tx {
+            let _ = tx.send(encode_scan_file(&remote)).await;
         }
         pushed.push(remote);
     }
@@ -469,6 +566,12 @@ async fn pull_file(
     remote_path: String,
     file_name: String,
 ) -> Result<Option<String>, String> {
+    if file_name.contains(['/', '\\', ':'])
+        || file_name.is_empty()
+        || matches!(file_name.as_str(), "." | "..")
+    {
+        return Err("Geçersiz dosya adı".into());
+    }
     let default_dir = dirs::download_dir().unwrap_or_default();
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
@@ -504,9 +607,15 @@ async fn pull_file(
 
 #[tauri::command]
 async fn save_screenshot(data_url: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || write_screenshot(&data_url))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn write_screenshot(data_url: &str) -> Result<String, String> {
     let b64 = data_url
         .strip_prefix("data:image/png;base64,")
-        .unwrap_or(&data_url);
+        .unwrap_or(data_url);
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(b64)
         .map_err(|e| format!("Ekran görüntüsü çözülemedi: {e}"))?;
@@ -516,7 +625,7 @@ async fn save_screenshot(data_url: String) -> Result<String, String> {
     std::fs::create_dir_all(&base_dir).map_err(|e| e.to_string())?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
     let full_path = base_dir.join(format!("DeXLink-{stamp}.png"));
     std::fs::write(&full_path, bytes).map_err(|e| e.to_string())?;
@@ -592,22 +701,17 @@ fn main() {
         ])
         .setup(|app| {
             let handle = app.handle().clone();
-            let active_flag = app.state::<AppState>().session_active.clone();
+            let session = app.state::<AppState>().session.clone();
             tauri::async_runtime::spawn(async move {
-                let mut last_snapshot = String::new();
+                let mut last_snapshot = Vec::new();
                 loop {
-                    if !active_flag.load(Ordering::SeqCst) {
+                    if session.try_lock().is_ok_and(|slot| slot.is_none()) {
                         let devices = list_devices().await;
-                        let snap = serde_json::to_string(
-                            &devices
-                                .iter()
-                                .map(|d| (&d.serial, &d.state, &d.model, d.battery_level, d.is_charging))
-                                .collect::<Vec<_>>(),
-                        )
-                        .unwrap_or_default();
-                        if snap != last_snapshot {
-                            last_snapshot = snap;
-                            let _ = handle.emit("adb:devices-changed", devices);
+                        if devices != last_snapshot
+                            && session.try_lock().is_ok_and(|slot| slot.is_none())
+                        {
+                            let _ = handle.emit("adb:devices-changed", &devices);
+                            last_snapshot = devices;
                         }
                     }
                     tokio::time::sleep(Duration::from_millis(2500)).await;
@@ -621,7 +725,7 @@ fn main() {
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
             let state = app_handle.state::<AppState>();
-            tauri::async_runtime::block_on(teardown_session(&state, None, None));
+            tauri::async_runtime::block_on(teardown_session(&state));
         }
     });
 }

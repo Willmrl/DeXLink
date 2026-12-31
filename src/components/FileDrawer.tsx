@@ -1,5 +1,5 @@
 import { ArrowUp, Download, File as FileIcon, Folder, RefreshCw, Upload, X } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { RemoteFileEntry } from '../types';
 import { dexlinkApi } from '../api/bridge';
 
@@ -29,18 +29,23 @@ export function FileDrawer({ open, serial, onClose, onToast }: FileDrawerProps) 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const request = useRef(0);
+  const pathRef = useRef(currentPath);
   const loadDir = useCallback(
     async (targetPath: string) => {
+      const id = ++request.current;
       setLoading(true);
       setError(null);
       try {
         const list = await dexlinkApi.listFiles(serial, targetPath);
+        if (request.current !== id) return;
+        pathRef.current = targetPath;
         setEntries(list);
         setCurrentPath(targetPath);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Klasör okunamadı');
+        if (request.current === id) setError(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoading(false);
+        if (request.current === id) setLoading(false);
       }
     },
     [serial],
@@ -48,9 +53,10 @@ export function FileDrawer({ open, serial, onClose, onToast }: FileDrawerProps) 
 
   useEffect(() => {
     if (open) {
-      void loadDir(currentPath);
+      void loadDir(pathRef.current);
     }
-  }, [open, currentPath, loadDir]);
+    return () => { request.current++; };
+  }, [open, loadDir]);
 
   if (!open) return null;
 
@@ -64,10 +70,11 @@ export function FileDrawer({ open, serial, onClose, onToast }: FileDrawerProps) 
 
   const handleUpload = async () => {
     try {
+      const id = request.current;
       const pushed = await dexlinkApi.pickAndPushFiles(serial, currentPath);
       if (pushed.length > 0) {
         onToast(`${pushed.length} dosya gönderildi`);
-        await loadDir(currentPath);
+        if (request.current === id) await loadDir(currentPath);
       }
     } catch (err) {
       onToast(`Gönderme hatası: ${err instanceof Error ? err.message : String(err)}`);
@@ -132,8 +139,7 @@ export function FileDrawer({ open, serial, onClose, onToast }: FileDrawerProps) 
             key={entry.path}
             className="file-row"
             onDoubleClick={() => {
-              if (entry.isDir) void loadDir(entry.path);
-              else void handleDownload(entry);
+              if (!entry.isDir) void handleDownload(entry);
             }}
           >
             <div

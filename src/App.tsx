@@ -1,4 +1,5 @@
 import {
+  Monitor, Gamepad2, PanelsTopLeft, ChevronDown, CircleHelp, Volume2, Maximize, SlidersHorizontal,
   Battery,
   BatteryCharging,
   Cast,
@@ -12,19 +13,20 @@ import {
   Smartphone,
   Square,
   Sun,
-  Tablet,
   Unplug,
   Usb,
   Wifi,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { dexlinkApi } from './api/bridge';
 import { SessionView } from './components/SessionView';
 import type {
   AdbStatus,
   ConnectionMode,
   DeviceInfo,
+  GameDisplaySource,
+  GameInputMode,
   MdnsService,
   SessionConfig,
   SessionConnectionInfo,
@@ -65,10 +67,11 @@ function isTabletDevice(device: DeviceInfo): boolean {
   if (m.includes('sm-x') || m.includes('sm-t') || m.includes('tab') || p.includes('gts')) {
     return true;
   }
+  if (/sm-[safmnzg]/.test(m)) return false;
   const match = device.screenSize.match(/^(\d+)x(\d+)$/);
   if (match) {
     const minDim = Math.min(Number(match[1]), Number(match[2]));
-    return minDim >= 1400;
+    return minDim >= 1400 && Math.max(Number(match[1]), Number(match[2])) / minDim <= 1.8;
   }
   return false;
 }
@@ -83,6 +86,28 @@ function getInitialTheme(): Theme {
   return 'light';
 }
 
+interface SettingProps {
+  label: string;
+  value: string | number;
+  options: readonly (number | {value: string; text: string})[];
+  unit?: string;
+  onChange: (value: string) => void;
+}
+
+function Setting({label, value, options, unit, onChange}: SettingProps) {
+  return (
+    <label className="setting">
+      {label}
+      <select value={value} onChange={e => onChange(e.target.value)}>
+        {options.map(item => typeof item === 'number'
+          ? <option key={item} value={item}>{item} {unit}</option>
+          : <option key={item.value} value={item.value}>{item.text}</option>)}
+      </select>
+      <ChevronDown size={14} aria-hidden="true" />
+    </label>
+  );
+}
+
 export function App() {
   const [theme, setTheme] = useState<Theme>(getInitialTheme);
   const [adbStatus, setAdbStatus] = useState<AdbStatus | null>(null);
@@ -92,6 +117,8 @@ export function App() {
 
   // Output & stream parameters
   const [sessionMode, setSessionMode] = useState<SessionMode>('dex');
+  const [gameDisplay, setGameDisplay] = useState<GameDisplaySource>('mirror');
+  const [gameInputMode, setGameInputMode] = useState<GameInputMode>('uhid');
   const [activeProfileId, setActiveProfileId] = useState<string>('fhd');
   const [resolutionId, setResolutionId] = useState<string>('1080p');
   const [maxFps, setMaxFps] = useState<number>(60);
@@ -103,6 +130,7 @@ export function App() {
   const [flexDisplay, setFlexDisplay] = useState<boolean>(false);
 
   // Wireless state
+  const scanning = useRef(false);
   const [mdnsServices, setMdnsServices] = useState<MdnsService[]>([]);
   const [mdnsScanning, setMdnsScanning] = useState(false);
   const [wirelessTab, setWirelessTab] = useState<'connect' | 'pair'>('connect');
@@ -112,6 +140,7 @@ export function App() {
   const [wirelessBusy, setWirelessBusy] = useState(false);
 
   // Session & feedback state
+  const sessionUrl = useRef<string | null>(null);
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -138,13 +167,18 @@ export function App() {
   }, [toast]);
 
   useEffect(() => {
-    void dexlinkApi.getAdbStatus().then(setAdbStatus);
-    void dexlinkApi.getDevices().then((list) => {
-      setDevices(list);
-      if (list.length > 0) setSelectedSerial(list[0].serial);
-    });
+    let stale = false;
+    const initial = window.setTimeout(() => {
+      void dexlinkApi.getAdbStatus().then(setAdbStatus);
+      void dexlinkApi.getDevices().then((list) => {
+        if (stale) return;
+        setDevices(list);
+        setSelectedSerial((prev) => prev || list[0]?.serial || '');
+      });
+    }, 0);
 
     const offDevices = dexlinkApi.onDevicesChanged((list) => {
+      stale = true;
       setDevices(list);
       setSelectedSerial((prev) => {
         if (list.some((d) => d.serial === prev)) return prev;
@@ -152,7 +186,9 @@ export function App() {
       });
     });
 
-    const offEnded = dexlinkApi.onSessionEnded(({ reason }) => {
+    const offEnded = dexlinkApi.onSessionEnded(({ reason, wsUrl }) => {
+      if (sessionUrl.current !== wsUrl) return;
+      sessionUrl.current = null;
       setSession(null);
       setConnecting(false);
       if (reason) showToast(reason);
@@ -163,6 +199,8 @@ export function App() {
     });
 
     return () => {
+      stale = true;
+      clearTimeout(initial);
       offDevices();
       offEnded();
       offClip();
@@ -174,7 +212,7 @@ export function App() {
     [devices],
   );
   const wifiDevices = useMemo(
-    () => devices.filter((d) => d.connectionType === 'wifi'),
+    () => devices.filter((d) => d.connectionType === 'wifi' && d.state !== 'offline'),
     [devices],
   );
   const visibleDevices = connectionMode === 'usb' ? usbDevices : wifiDevices;
@@ -182,6 +220,7 @@ export function App() {
   const activeDevice = useMemo(
     () =>
       visibleDevices.find((d) => d.serial === selectedSerial) ??
+      visibleDevices.find((d) => d.state === 'device') ??
       visibleDevices[0] ??
       null,
     [visibleDevices, selectedSerial],
@@ -198,20 +237,26 @@ export function App() {
   );
 
   const refreshMdns = useCallback(async () => {
+    if (scanning.current) return;
+    scanning.current = true;
     setMdnsScanning(true);
     try {
       const found = await dexlinkApi.discoverMdnsServices();
       setMdnsServices(found);
+    } catch (err) {
+      setError(String(err));
     } finally {
+      scanning.current = false;
       setMdnsScanning(false);
     }
   }, []);
 
   useEffect(() => {
-    if (connectionMode === 'wifi') {
-      void refreshMdns();
-    }
-  }, [connectionMode, refreshMdns]);
+    if (connectionMode !== 'wifi' || wifiDevices.length || session || wirelessBusy) return;
+    void refreshMdns();
+    const timer = window.setInterval(() => void refreshMdns(), 5000);
+    return () => window.clearInterval(timer);
+  }, [connectionMode, wifiDevices.length, session, wirelessBusy, refreshMdns]);
 
   const applyProfile = (profile: QuickProfile) => {
     setActiveProfileId(profile.id);
@@ -231,7 +276,7 @@ export function App() {
   };
 
   const handleStart = async () => {
-    if (!activeDevice || activeDevice.state !== 'device') return;
+    if (connecting || !activeDevice || activeDevice.state !== 'device') return;
     setError(null);
     setConnecting(true);
 
@@ -249,21 +294,31 @@ export function App() {
       turnScreenOff,
       flexDisplay,
       androidMajor: Number.isFinite(parsedMajor) ? parsedMajor : undefined,
+      gameDisplay: sessionMode === 'game' ? gameDisplay : undefined,
+      gameInputMode: sessionMode === 'game' ? gameInputMode : undefined,
     };
 
     try {
       const conn = await dexlinkApi.startSession(config);
+      sessionUrl.current = conn.wsUrl;
       setSession(conn);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Bağlantı başlatılamadı');
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setConnecting(false);
     }
   };
 
   const handleDisconnect = async () => {
-    await dexlinkApi.stopSession();
-    setSession(null);
+    if (!sessionUrl.current) return;
+    sessionUrl.current = null;
+    try {
+      await dexlinkApi.stopSession();
+    } catch (err) {
+      showToast(String(err));
+    } finally {
+      setSession(null);
+    }
   };
 
   const handleApplyTweaks = async () => {
@@ -297,13 +352,23 @@ export function App() {
     setError(null);
     try {
       const res = await dexlinkApi.enableWirelessFromUsb(serial);
-      showToast(res.message);
       if (res.success && res.address) {
         const list = await dexlinkApi.getDevices();
         setDevices(list);
         setConnectionMode('wifi');
         setSelectedSerial(res.address);
+        if (list.some((d) => d.serial === res.address && d.state === 'device')) {
+          showToast(res.message);
+        } else {
+          setError('Wi-Fi bağlantısı kesildi. Kabloyu çıkarmadan tekrar deneyin.');
+        }
+      } else {
+        setError(res.message);
+        showToast(res.message);
       }
+    } catch (err) {
+      setError(String(err));
+      showToast(String(err));
     } finally {
       setWirelessBusy(false);
     }
@@ -359,17 +424,17 @@ export function App() {
     showToast(res.message);
   };
 
-  if (session && activeDevice) {
+  if (session) {
     return (
       <div className="app-shell session-active">
         <SessionView
           session={session}
-          serial={activeDevice.serial}
+          serial={session.serial}
           initialScreenOff={turnScreenOff}
           onDisconnect={() => void handleDisconnect()}
           onToast={showToast}
         />
-        {toast && <div className="toast">{toast}</div>}
+        {toast && <div className="toast" role="status">{toast}</div>}
       </div>
     );
   }
@@ -383,6 +448,10 @@ export function App() {
       {/* Slim top utility bar */}
       <header className="topbar" data-tauri-drag-region>
         <div className="topbar-left" data-tauri-drag-region>
+          <svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true">
+            <rect width="32" height="32" rx="9" fill="var(--signal)" />
+            <path d="M12 22H6V8H25V17M16 25V14H26V25Z" stroke="white" strokeWidth="2.2" strokeLinejoin="round" fill="none"/>
+          </svg>
           <span className="wordmark">DeXLink</span>
         </div>
 
@@ -394,8 +463,8 @@ export function App() {
               className={connectionMode === 'usb' ? 'active' : ''}
               onClick={() => setConnectionMode('usb')}
             >
-              <Usb size={13} />
-              <span>Kablolu</span>
+              <Usb size={16} />
+              <span>USB</span>
               {usbDevices.length > 0 && <span className="count-dot" />}
             </button>
             <button
@@ -404,8 +473,8 @@ export function App() {
               className={connectionMode === 'wifi' ? 'active' : ''}
               onClick={() => setConnectionMode('wifi')}
             >
-              <Wifi size={13} />
-              <span>Kablosuz</span>
+              <Wifi size={16} />
+              <span>Wi-Fi</span>
               {wifiDevices.length > 0 && <span className="count-dot" />}
             </button>
           </div>
@@ -473,7 +542,7 @@ export function App() {
                 <Cast size={17} className="miracast-glyph" />
                 <div>
                   <h3>Kablosuz DeX alıcısı</h3>
-                  <p>Bilgisayarı tabletin Kablosuz DeX menüsünde görünür yapar.</p>
+                  <p>Bu bilgisayarı Kablosuz DeX menüsünde gösterin.</p>
                 </div>
               </div>
               <div className="miracast-actions">
@@ -498,10 +567,7 @@ export function App() {
             <section className="device-stage">
               <div className="device-hero-row">
                 <div className={`hw-silhouette ${isTablet ? 'tablet' : 'phone'}`}>
-                  <div className="hw-screen">
-                    <span className={`hw-led ${activeDevice.state === 'device' ? 'ok' : 'warn'}`} />
-                    {isTablet ? <Tablet size={20} strokeWidth={1.5} /> : <Smartphone size={20} strokeWidth={1.5} />}
-                  </div>
+                  <div className="hw-screen" aria-hidden="true" />
                 </div>
 
                 <div className="device-heading">
@@ -544,7 +610,7 @@ export function App() {
                 <div className="spec-cell">
                   <span className="spec-label">Arayüz</span>
                   <span className="spec-val tabular">
-                    {activeDevice.oneUiVersion ? `One UI ${activeDevice.oneUiVersion}` : activeDevice.manufacturer}
+                    {activeDevice.oneUiVersion ? `One UI ${activeDevice.oneUiVersion}` : activeDevice.manufacturer || '—'}
                   </span>
                 </div>
                 <div className="spec-cell">
@@ -573,7 +639,11 @@ export function App() {
               <div className="output-summary">
                 <span>Çıkış</span>
                 <strong className="tabular">
-                  {sessionMode === 'dex' ? 'DeX Masaüstü' : 'Ekran Yansıtma'}
+                  {sessionMode === 'dex'
+                    ? 'DeX Masaüstü'
+                    : sessionMode === 'game'
+                      ? `Oyun (${gameInputMode === 'uhid' ? 'HID' : 'Tuş Eşleme'})`
+                      : 'Ekran Yansıtma'}
                 </strong>
                 <span className="summary-sep">/</span>
                 <strong className="tabular">
@@ -599,7 +669,11 @@ export function App() {
                   ) : (
                     <>
                       <Play size={15} fill="currentColor" />
-                      {sessionMode === 'dex' ? "DeX'i başlat" : 'Ekranı başlat'}
+                      {sessionMode === 'dex'
+                        ? "DeX'i başlat"
+                        : sessionMode === 'game'
+                          ? 'Oyunu başlat'
+                          : 'Yansıtmayı başlat'}
                     </>
                   )}
                 </button>
@@ -611,7 +685,7 @@ export function App() {
                     onClick={() => void handleEnableWirelessFromUsb(activeDevice.serial)}
                   >
                     <Wifi size={14} />
-                    {wirelessBusy ? 'Aktarılıyor' : 'Kablosuza geçir'}
+                    {wirelessBusy ? 'Wi-Fi doğrulanıyor…' : 'Kablosuza geçir'}
                   </button>
                 )}
 
@@ -629,42 +703,20 @@ export function App() {
             </section>
           ) : connectionMode === 'usb' ? (
             <section className="empty-stage">
-              <div className="empty-top">
-                <div>
-                  <h1>Cihaz bekleniyor</h1>
-                  <p>Samsung telefon veya tabletinizi USB kablosu ile bağlayın.</p>
-                </div>
-                <button
-                  className="icon-tool"
-                  title="Cihazları yenile"
-                  onClick={() => void handleRefresh()}
-                >
-                  <RefreshCw size={15} />
-                </button>
-              </div>
-
-              <ol className="guide-steps">
-                <li>
-                  <span className="step-idx">1</span>
-                  <p>
-                    Ayarlar içinden <strong>Yapım numarası</strong>na 7 kez dokunup geliştirici
-                    seçeneklerini açın.
-                  </p>
-                </li>
-                <li>
-                  <span className="step-idx">2</span>
-                  <p>
-                    <strong>USB hata ayıklama</strong> anahtarını etkinleştirin.
-                  </p>
-                </li>
-                <li>
-                  <span className="step-idx">3</span>
-                  <p>
-                    Kabloyu takıp ekrandaki izni onaylayın.
-                  </p>
-                </li>
-              </ol>
-
+              <img className="connection-art" src="/connection.svg" alt="" />
+              <h1>Cihazınızı bağlayın</h1>
+              <p>Telefonunuzu veya tabletinizi USB kablosuyla bu bilgisayara bağlayın.</p>
+              <button className="btn-primary" onClick={() => void handleRefresh()}>
+                <RefreshCw size={16} /> Cihazları tara
+              </button>
+              <details className="guide">
+                <summary><CircleHelp size={16} /> İlk bağlantı için yardım <ChevronDown size={15} /></summary>
+                <ol className="guide-steps">
+                  <li>Ayarlar’da <strong>Yapım numarası</strong> seçeneğine 7 kez dokunun.</li>
+                  <li>Geliştirici seçeneklerinde <strong>USB hata ayıklama</strong> özelliğini açın.</li>
+                  <li>Kabloyu takın ve cihazınızdaki izin isteğini onaylayın.</li>
+                </ol>
+              </details>
               {adbStatus && !adbStatus.found && (
                 <div className="error-line">
                   ADB bulunamadı. Android platform-tools kurulu olmalıdır.
@@ -676,7 +728,7 @@ export function App() {
               <div className="empty-top">
                 <div>
                   <h1>Wi-Fi bağlantısı</h1>
-                  <p>DeXLink özellikleriyle kablosuz bağlanmak için bir yöntem seçin.</p>
+                  <p>Cihazınızı ve bilgisayarınızı aynı ağa bağlayın.</p>
                 </div>
                 <button
                   className="icon-tool"
@@ -697,8 +749,8 @@ export function App() {
                     disabled={wirelessBusy}
                     onClick={() => void handleEnableWirelessFromUsb(onlineUsbDevice.serial)}
                   >
-                    <Wifi size={13} />
-                    {wirelessBusy ? 'Aktarılıyor' : 'Kablosuza geçir'}
+                    <Wifi size={16} />
+                    {wirelessBusy ? 'Wi-Fi doğrulanıyor…' : 'Kablosuza geçir'}
                   </button>
                 </div>
               )}
@@ -741,12 +793,14 @@ export function App() {
 
               <div className="tab-line">
                 <button
+                  aria-pressed={wirelessTab === 'connect'}
                   className={wirelessTab === 'connect' ? 'active' : ''}
                   onClick={() => setWirelessTab('connect')}
                 >
                   IP ile bağlan
                 </button>
                 <button
+                  aria-pressed={wirelessTab === 'pair'}
                   className={wirelessTab === 'pair' ? 'active' : ''}
                   onClick={() => setWirelessTab('pair')}
                 >
@@ -759,7 +813,7 @@ export function App() {
                   <input
                     className="field-input tabular"
                     type="text"
-                    placeholder="192.168.1.45:5555"
+                    aria-label="Bağlantı adresi" placeholder="192.168.1.45:5555"
                     value={wifiAddress}
                     onChange={(e) => setWifiAddress(e.target.value)}
                     onKeyDown={(e) => {
@@ -779,14 +833,14 @@ export function App() {
                   <input
                     className="field-input tabular"
                     type="text"
-                    placeholder="IP:Port"
+                    aria-label="Eşleştirme adresi" placeholder="IP:Port"
                     value={pairAddress}
                     onChange={(e) => setPairAddress(e.target.value)}
                   />
                   <input
                     className="field-input code tabular"
                     type="text"
-                    placeholder="6 haneli kod"
+                    aria-label="Eşleştirme kodu" placeholder="6 haneli kod"
                     value={pairCode}
                     onChange={(e) => setPairCode(e.target.value)}
                     onKeyDown={(e) => {
@@ -810,24 +864,78 @@ export function App() {
 
         {/* Right Inspector Rail — always visible, clean hardware control strip */}
         <aside className="inspector">
+          <h2><SlidersHorizontal size={18}/> Oturum ayarları</h2>
           <div className="inspector-section">
             <div className="control-row">
-              <span className="control-label">Çıkış modu</span>
-              <div className="seg-track">
+              <span className="control-label">Görüntü modu</span>
+              <div className="seg-track modes">
                 <button
+                  aria-pressed={sessionMode === 'dex'}
                   className={sessionMode === 'dex' ? 'active' : ''}
                   onClick={() => setSessionMode('dex')}
                 >
-                  DeX Masaüstü
+                  <Monitor size={22} strokeWidth={1.7} /> DeX
                 </button>
                 <button
+                  aria-pressed={sessionMode === 'mirror'}
                   className={sessionMode === 'mirror' ? 'active' : ''}
                   onClick={() => setSessionMode('mirror')}
                 >
-                  Yansıtma
+                  <PanelsTopLeft size={22} strokeWidth={1.7} /> Yansıtma
+                </button>
+                <button
+                  aria-pressed={sessionMode === 'game'}
+                  className={sessionMode === 'game' ? 'active' : ''}
+                  onClick={() => setSessionMode('game')}
+                >
+                  <Gamepad2 size={22} strokeWidth={1.7} /> Oyun
                 </button>
               </div>
             </div>
+
+            {sessionMode === 'game' && (
+              <>
+                <div className="control-row">
+                  <span className="control-label">Oyun ekranı</span>
+                  <div className="seg-track">
+                    <button
+                      aria-pressed={gameDisplay === 'mirror'}
+                      className={gameDisplay === 'mirror' ? 'active' : ''}
+                      onClick={() => setGameDisplay('mirror')}
+                    >
+                      Ana Ekran
+                    </button>
+                    <button
+                      aria-pressed={gameDisplay === 'dex'}
+                      className={gameDisplay === 'dex' ? 'active' : ''}
+                      onClick={() => setGameDisplay('dex')}
+                    >
+                      DeX Ekranı
+                    </button>
+                  </div>
+                </div>
+
+                <div className="control-row">
+                  <span className="control-label">Kontrol motoru</span>
+                  <div className="seg-track">
+                    <button
+                      aria-pressed={gameInputMode === 'uhid'}
+                      className={gameInputMode === 'uhid' ? 'active' : ''}
+                      onClick={() => setGameInputMode('uhid')}
+                    >
+                      Gerçek HID
+                    </button>
+                    <button
+                      aria-pressed={gameInputMode === 'keymap'}
+                      className={gameInputMode === 'keymap' ? 'active' : ''}
+                      onClick={() => setGameInputMode('keymap')}
+                    >
+                      Tuş Eşleme
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
 
             <div className="control-row">
               <span className="control-label">Hızlı profil</span>
@@ -835,6 +943,7 @@ export function App() {
                 {PROFILES.map((p) => (
                   <button
                     key={p.id}
+                    aria-pressed={activeProfileId === p.id}
                     className={activeProfileId === p.id ? 'active' : ''}
                     onClick={() => applyProfile(p)}
                   >
@@ -845,99 +954,24 @@ export function App() {
             </div>
           </div>
 
-          <div className="inspector-section">
-            <div className="control-row">
-              <span className="control-label">Çözünürlük</span>
-              <div className="seg-track tabular">
-                {RESOLUTIONS.map((r) => (
-                  <button
-                    key={r.id}
-                    className={resolutionId === r.id ? 'active' : ''}
-                    title={`${r.width}×${r.height}`}
-                    onClick={() => {
-                      setResolutionId(r.id);
-                      setActiveProfileId('');
-                    }}
-                  >
-                    {r.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="control-row">
-              <span className="control-label">Kare hızı (FPS)</span>
-              <div className="seg-track tabular">
-                {FPS_OPTIONS.map((v) => (
-                  <button
-                    key={v}
-                    className={maxFps === v ? 'active' : ''}
-                    onClick={() => {
-                      setMaxFps(v);
-                      setActiveProfileId('');
-                    }}
-                  >
-                    {v}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="control-row">
-              <span className="control-label">Ölçek (DPI)</span>
-              <div className="seg-track tabular">
-                {DPI_OPTIONS.map((v) => (
-                  <button
-                    key={v}
-                    className={dpi === v ? 'active' : ''}
-                    onClick={() => {
-                      setDpi(v);
-                      setActiveProfileId('');
-                    }}
-                  >
-                    {v}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="control-row">
-              <span className="control-label">Bitrate (Mbps)</span>
-              <div className="seg-track tabular">
-                {BITRATE_OPTIONS.map((v) => (
-                  <button
-                    key={v}
-                    className={bitRateMbps === v ? 'active' : ''}
-                    onClick={() => {
-                      setBitRateMbps(v);
-                      setActiveProfileId('');
-                    }}
-                  >
-                    {v}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="control-row">
-              <span className="control-label">Codec</span>
-              <div className="seg-track tabular">
-                {(['h264', 'h265'] as const).map((c) => (
-                  <button
-                    key={c}
-                    className={codec === c ? 'active' : ''}
-                    onClick={() => setCodec(c)}
-                  >
-                    {c.toUpperCase()}
-                  </button>
-                ))}
-              </div>
-            </div>
+          <div className="inspector-section video-settings">
+            <Setting label="Çözünürlük" value={resolutionId}
+              options={RESOLUTIONS.map(r => ({ value: r.id, text: r.width + ' × ' + r.height }))}
+              onChange={v => { setResolutionId(v); setActiveProfileId(''); }} />
+            <Setting label="Kare hızı" value={maxFps} options={FPS_OPTIONS} unit="FPS"
+              onChange={v => { setMaxFps(Number(v)); setActiveProfileId(''); }} />
+            <Setting label="Ekran yoğunluğu" value={dpi} options={DPI_OPTIONS} unit="DPI"
+              onChange={v => { setDpi(Number(v)); setActiveProfileId(''); }} />
+            <Setting label="Bit hızı" value={bitRateMbps} options={BITRATE_OPTIONS} unit="Mbps"
+              onChange={v => { setBitRateMbps(Number(v)); setActiveProfileId(''); }} />
+            <Setting label="Video kodlayıcı" value={codec}
+              options={[{value:'h264', text:'H.264'}, {value:'h265', text:'H.265'}]}
+              onChange={v => setCodec(v === 'h265' ? 'h265' : 'h264')} />
           </div>
 
           <div className="inspector-section switches">
             <label className="switch-row">
-              <span>Bilgisayara ses aktar</span>
+              <Volume2 size={16} /><span>Bilgisayara ses aktar</span>
               <input
                 type="checkbox"
                 checked={audio}
@@ -947,7 +981,7 @@ export function App() {
             </label>
 
             <label className="switch-row">
-              <span>Telefon ekranını kapat</span>
+              <Smartphone size={16} /><span>Cihaz ekranını kapat</span>
               <input
                 type="checkbox"
                 checked={turnScreenOff}
@@ -957,7 +991,7 @@ export function App() {
             </label>
 
             <label className="switch-row">
-              <span>Pencereye göre boyutlandır</span>
+              <Maximize size={16} /><span>Pencereye göre boyutlandır</span>
               <input
                 type="checkbox"
                 checked={flexDisplay}
@@ -971,7 +1005,7 @@ export function App() {
             <div className="opt-header">
               <span>DeX optimizasyonu</span>
               <span className="adb-ver tabular">
-                {adbStatus?.found ? `ADB ${adbStatus.version ?? ''}` : 'ADB yok'}
+                {adbStatus?.found ? `ADB ${adbStatus.version ?? ''}` : adbStatus ? 'ADB yok' : ''}
               </span>
             </div>
             <div className="opt-buttons">
@@ -995,7 +1029,7 @@ export function App() {
         </aside>
       </div>
 
-      {toast && <div className="toast">{toast}</div>}
+      {toast && <div className="toast" role="status">{toast}</div>}
     </div>
   );
 }

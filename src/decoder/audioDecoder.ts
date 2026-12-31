@@ -7,7 +7,14 @@ export class OpusAudioPlayer {
   private decoder: AudioDecoder | null = null;
   private nextPlayTime = 0;
   private muted = false;
+  private disposed = false;
+  private failures = 0;
   private volume = 1.0;
+  private lowLatency = false;
+
+  constructor(lowLatency = false) {
+    this.lowLatency = lowLatency;
+  }
 
   private ensureAudioContext(): AudioContext {
     if (!this.ctx) {
@@ -37,18 +44,20 @@ export class OpusAudioPlayer {
   }
 
   public pushPacket(isConfig: boolean, pts: bigint, data: Uint8Array): void {
-    if (data.byteLength === 0) return;
+    if (this.disposed || data.byteLength === 0) return;
 
     if (isConfig) {
+      this.failures = 0;
       this.configureDecoder(data);
       return;
     }
 
+    if (this.failures >= 3) return;
     if (!this.decoder || this.decoder.state !== 'configured') {
       this.configureDecoder(null);
     }
 
-    if (!this.decoder || this.decoder.state !== 'configured') return;
+    if (!this.decoder || this.decoder.state !== 'configured' || this.decoder.decodeQueueSize >= 8) return;
 
     try {
       this.decoder.decode(
@@ -74,13 +83,26 @@ export class OpusAudioPlayer {
       this.decoder = null;
     }
 
-    const audioCtx = this.ensureAudioContext();
-    this.nextPlayTime = audioCtx.currentTime + 0.04;
+    let audioCtx: AudioContext;
+    try {
+      audioCtx = this.ensureAudioContext();
+    } catch (err) {
+      this.failures++;
+      console.warn('AudioContext unavailable:', err);
+      return;
+    }
+    const targetLead = this.lowLatency ? 0.015 : 0.035;
+    const maxDrift = this.lowLatency ? 0.065 : 0.16;
+    this.nextPlayTime = Math.max(this.nextPlayTime, audioCtx.currentTime + targetLead);
 
     const decoder = new AudioDecoder({
       output: (audioData: AudioData) => {
         try {
-          if (!this.ctx || !this.gain) return;
+          if (decoder !== this.decoder || !this.ctx || !this.gain || this.ctx.state !== 'running') return;
+          this.failures = 0;
+          const now = this.ctx.currentTime;
+          if (this.nextPlayTime - now > maxDrift) return;
+          if (this.nextPlayTime < now) this.nextPlayTime = now + targetLead;
           const channels = audioData.numberOfChannels;
           const frames = audioData.numberOfFrames;
           const buffer = this.ctx.createBuffer(channels, frames, audioData.sampleRate);
@@ -94,11 +116,6 @@ export class OpusAudioPlayer {
           src.buffer = buffer;
           src.connect(this.gain);
 
-          const now = this.ctx.currentTime;
-          // Drift correction: keep playback latency tightly bounded between 20ms and 160ms
-          if (this.nextPlayTime < now || this.nextPlayTime - now > 0.16) {
-            this.nextPlayTime = now + 0.035;
-          }
           src.start(this.nextPlayTime);
           this.nextPlayTime += buffer.duration;
         } catch {
@@ -108,6 +125,8 @@ export class OpusAudioPlayer {
         }
       },
       error: (err) => {
+        if (decoder !== this.decoder) return;
+        this.failures++;
         console.warn('AudioDecoder error:', err);
       },
     });
@@ -125,11 +144,14 @@ export class OpusAudioPlayer {
       decoder.configure(config);
       this.decoder = decoder;
     } catch (err) {
+      this.failures++;
+      if (decoder.state !== 'closed') decoder.close();
       console.warn('Failed to configure AudioDecoder:', err);
     }
   }
 
   public dispose(): void {
+    this.disposed = true;
     if (this.decoder) {
       try {
         if (this.decoder.state !== 'closed') this.decoder.close();

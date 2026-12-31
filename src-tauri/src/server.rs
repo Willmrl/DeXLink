@@ -1,6 +1,7 @@
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::process::Stdio;
-use tokio::net::TcpListener;
+use std::time::Duration;
 use tokio::process::Child;
 
 use rand::Rng;
@@ -25,25 +26,34 @@ impl ServerHandle {
     pub async fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill().await;
-            let _ = child.wait().await;
         }
         let fwd = format!("tcp:{}", self.port);
-        let _ = run_adb(&self.adb_path, &["-s", &self.serial, "forward", "--remove", &fwd], 4).await;
+        let _ = run_adb(
+            &self.adb_path,
+            &["-s", &self.serial, "forward", "--remove", &fwd],
+            4,
+        )
+        .await;
     }
 }
 
 fn server_candidates() -> Vec<PathBuf> {
     let mut list = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        list.push(cwd.join("resources").join(SCRCPY_SERVER_FILENAME));
-        list.push(cwd.join("..").join("resources").join(SCRCPY_SERVER_FILENAME));
-    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             list.push(dir.join(SCRCPY_SERVER_FILENAME));
+            list.push(
+                dir.join("_up_")
+                    .join("resources")
+                    .join(SCRCPY_SERVER_FILENAME),
+            );
             list.push(dir.join("resources").join(SCRCPY_SERVER_FILENAME));
             // Dev/release layout: src-tauri/target/release/dexlink.exe -> ../../../resources/
-            if let Some(root) = dir.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+            if let Some(root) = dir
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+            {
                 list.push(root.join("resources").join(SCRCPY_SERVER_FILENAME));
             }
         }
@@ -51,77 +61,112 @@ fn server_candidates() -> Vec<PathBuf> {
     list
 }
 
+fn valid_server(bytes: &[u8]) -> bool {
+    const SHA256: [u8; 32] = [
+        0x24, 0xc0, 0x77, 0xcb, 0x67, 0x5b, 0x72, 0xad, 0xfa, 0x75, 0x9e, 0x9d, 0x46, 0xa5, 0x61,
+        0x58, 0x52, 0x01, 0xa9, 0x99, 0xfb, 0xa1, 0x72, 0xe1, 0x96, 0xde, 0x85, 0xc7, 0x1a, 0xae,
+        0x7e, 0x56,
+    ];
+    Sha256::digest(bytes).as_slice() == SHA256
+}
+
 pub async fn ensure_scrcpy_server() -> Result<PathBuf, String> {
-    for candidate in server_candidates() {
-        if let Ok(meta) = std::fs::metadata(&candidate) {
-            if meta.is_file() && meta.len() > 50_000 {
-                return Ok(candidate);
-            }
+    let cache = dirs::cache_dir()
+        .ok_or("Önbellek dizini bulunamadı")?
+        .join("DeXLink");
+    let target = cache.join(SCRCPY_SERVER_FILENAME);
+    for candidate in server_candidates().into_iter().chain([target.clone()]) {
+        if tokio::fs::metadata(&candidate)
+            .await
+            .is_ok_and(|m| m.is_file() && m.len() < 2_000_000)
+            && tokio::fs::read(&candidate)
+                .await
+                .is_ok_and(|bytes| valid_server(&bytes))
+        {
+            return Ok(candidate);
         }
     }
-
-    // Fallback download into ./resources/scrcpy-server-v5.2
-    let target = std::env::current_dir()
-        .map_err(|e| e.to_string())?
-        .join("resources")
-        .join(SCRCPY_SERVER_FILENAME);
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-
     let client = reqwest::Client::builder()
         .user_agent("DeXLink")
+        .timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| e.to_string())?;
-    let bytes = client
+    let mut response = client
         .get(SCRCPY_SERVER_URL)
         .send()
         .await
-        .map_err(|e| format!("scrcpy-server indirilemedi: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("scrcpy-server HTTP hatası: {e}"))?
-        .bytes()
-        .await
-        .map_err(|e| format!("scrcpy-server okunamadı: {e}"))?;
-
-    if bytes.len() < 50_000 {
-        return Err("İndirilen scrcpy-server dosyası eksik görünüyor.".to_string());
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("scrcpy-server indirilemedi: {e}"))?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if bytes.len() + chunk.len() > 2_000_000 {
+            return Err("scrcpy-server boyutu geçersiz".into());
+        }
+        bytes.extend_from_slice(&chunk);
     }
-    std::fs::write(&target, &bytes).map_err(|e| e.to_string())?;
+    if !valid_server(&bytes) {
+        return Err("scrcpy-server bütünlüğü doğrulanamadı.".into());
+    }
+    tokio::fs::create_dir_all(cache)
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::fs::write(&target, bytes)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(target)
 }
 
-pub async fn get_free_port() -> Result<u16, String> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| format!("Boş port bulunamadı: {e}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| format!("Port okunamadı: {e}"))?
-        .port();
-    drop(listener);
-    Ok(port)
-}
-
 pub async fn start_server(adb_path: &str, config: &SessionConfig) -> Result<ServerHandle, String> {
+    if !matches!(config.codec.as_str(), "h264" | "h265")
+        || !matches!(config.mode.as_str(), "dex" | "mirror" | "game")
+        || config.serial.trim().is_empty()
+        || !(320..=4096).contains(&config.width)
+        || !(240..=4096).contains(&config.height)
+        || !(1..=240).contains(&config.max_fps)
+        || !(1..=200_000_000).contains(&config.bit_rate)
+    {
+        return Err("Geçersiz oturum ayarları".into());
+    }
     let local_jar = ensure_scrcpy_server().await?;
     let local_jar_str = local_jar.to_string_lossy().to_string();
 
-    run_adb(adb_path, &["-s", &config.serial, "push", &local_jar_str, REMOTE_SERVER_PATH], 20).await?;
+    run_adb(
+        adb_path,
+        &[
+            "-s",
+            &config.serial,
+            "push",
+            &local_jar_str,
+            REMOTE_SERVER_PATH,
+        ],
+        20,
+    )
+    .await?;
 
     let scid_int: u32 = rand::thread_rng().gen::<u32>() & 0x7fff_ffff;
     let scid = format!("{scid_int:08x}");
-    let port = get_free_port().await?;
-    let fwd_local = format!("tcp:{port}");
     let fwd_remote = format!("localabstract:scrcpy_{scid}");
-
-    run_adb(adb_path, &["-s", &config.serial, "forward", &fwd_local, &fwd_remote], 6).await?;
+    let port = run_adb(
+        adb_path,
+        &["-s", &config.serial, "forward", "tcp:0", &fwd_remote],
+        6,
+    )
+    .await?
+    .trim()
+    .parse::<u16>()
+    .map_err(|_| "ADB portu okunamadı")?;
+    let mut handle = ServerHandle {
+        adb_path: adb_path.to_string(),
+        serial: config.serial.clone(),
+        port,
+        child: None,
+    };
 
     // Minimal scrcpy-server v5.2 options:
     // Keeping cmdline short prevents Samsung One UI 8 libstagefright
     // stack buffer overflow in android::ACodec::reconfigEncoder4OtherApps.
-    let aligned_w = ((config.width as f64 / 8.0).round() as u32 * 8).max(320);
-    let aligned_h = ((config.height as f64 / 8.0).round() as u32 * 8).max(240);
+    let aligned_w = (config.width + 4) & !7;
+    let aligned_h = (config.height + 4) & !7;
     let dpi = config.dpi.clamp(120, 480);
 
     let mut args = vec![
@@ -136,9 +181,7 @@ pub async fn start_server(adb_path: &str, config: &SessionConfig) -> Result<Serv
     if config.bit_rate != 8_000_000 {
         args.push(format!("video_bit_rate={}", config.bit_rate));
     }
-    if config.max_fps != 60 {
-        args.push(format!("max_fps={}", config.max_fps));
-    }
+    args.push(format!("max_fps={}", config.max_fps));
     if !config.audio {
         args.push("audio=false".to_string());
     }
@@ -155,6 +198,20 @@ pub async fn start_server(adb_path: &str, config: &SessionConfig) -> Result<Serv
             args.push("vd_desktop_mode=true".to_string());
         }
         args.push("display_ime_policy=hide".to_string());
+    } else if config.mode == "game" {
+        let game_display = config.game_display.as_deref().unwrap_or("mirror");
+        if game_display == "dex" {
+            args.push(format!("new_display={aligned_w}x{aligned_h}/{dpi}"));
+            args.push("vd_destroy_content=false".to_string());
+            if config.android_major.unwrap_or(0) >= 17 {
+                args.push("vd_desktop_mode=true".to_string());
+            }
+            args.push("display_ime_policy=hide".to_string());
+        } else {
+            args.push(format!("max_size={}", aligned_w.max(aligned_h)));
+        }
+        // Short low-latency codec option (keeps cmdline safe for One UI 8 libstagefright)
+        args.push("video_codec_options=i-frame-interval=1,priority=0".to_string());
     } else {
         args.push(format!("max_size={}", aligned_w.max(aligned_h)));
     }
@@ -167,15 +224,29 @@ pub async fn start_server(adb_path: &str, config: &SessionConfig) -> Result<Serv
     let child = hidden_command(adb_path)
         .args(["-s", &config.serial, "shell", &shell_cmd])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("scrcpy-server başlatılamadı: {e}"))?;
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn();
+    match child {
+        Ok(child) => {
+            handle.child = Some(child);
+            Ok(handle)
+        }
+        Err(e) => {
+            handle.stop().await;
+            Err(format!("scrcpy-server başlatılamadı: {e}"))
+        }
+    }
+}
 
-    Ok(ServerHandle {
-        adb_path: adb_path.to_string(),
-        serial: config.serial.clone(),
-        port,
-        child: Some(child),
-    })
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn server_matches_bundled_version() {
+        assert!(super::valid_server(include_bytes!(
+            "../../resources/scrcpy-server-v5.2"
+        )));
+        assert!(!super::valid_server(b"corrupt"));
+    }
 }
